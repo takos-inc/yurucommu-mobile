@@ -36,7 +36,7 @@ jobs:
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          repository: tako0614/yurucommu-core
+          repository: takos-inc/yurucommu-core
           ref: ${{ env.YURUCOMMU_CORE_SOURCE_REF }}
           path: yurucommu-core
           persist-credentials: false

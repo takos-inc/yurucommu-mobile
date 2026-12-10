@@ -9,10 +9,10 @@ export const productAdapter: MobileProductAdapter = {
   hostCenterLabel: "Takosumi",
   hostCenterUrl: "https://app.takosumi.com/new",
   hostCenterProduct: "yurucommu",
-  hostCenterSource: { git: "https://github.com/tako0614/yurucommu.git" },
+  hostCenterSource: { git: "https://github.com/takos-inc/yurucommu.git" },
   directDeployLabel: "Cloudflare",
   directDeployUrl:
-    "https://deploy.workers.cloudflare.com/?url=https://github.com/tako0614/yurucommu",
+    "https://deploy.workers.cloudflare.com/?url=https://github.com/takos-inc/yurucommu",
   directDeployDescription: "Cloudflareへ直接デプロイして接続する",
   urlPlaceholder: "https://your-yurucommu.example",
   primaryActionLabel: "つなぐ",
