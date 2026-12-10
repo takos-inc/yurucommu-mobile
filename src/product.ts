@@ -7,9 +7,12 @@ export const productAdapter: MobileProductAdapter = {
   // Reads inside Japanese status sentences, so the noun is Japanese too.
   hostNoun: "Yurucommu サーバー",
   hostCenterLabel: "Takosumi",
-  hostCenterUrl: "https://app.takosumi.com/new",
+  hostCenterUrl: "https://app.takosumi.com/install",
   hostCenterProduct: "yurucommu",
-  hostCenterSource: { git: "https://github.com/takos-inc/yurucommu.git" },
+  hostCenterSource: {
+    git: "https://github.com/takos-inc/yurucommu.git",
+    path: "deploy/takoform-edge-v1",
+  },
   directDeployLabel: "Cloudflare",
   directDeployUrl:
     "https://deploy.workers.cloudflare.com/?url=https://github.com/takos-inc/yurucommu",
