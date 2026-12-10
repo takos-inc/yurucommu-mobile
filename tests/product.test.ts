@@ -31,12 +31,21 @@ test("Yurucommu exposes manual, Cloudflare, and Takosumi setup paths", () => {
     createHostCenterHref({
       adapter: productAdapter,
       returnUri: "yurucommu://connect",
+      handoffNonce: "nonce_0123456789ABCDEF",
     }),
   );
   expect(hostCenter.origin + hostCenter.pathname).toBe(
-    "https://app.takosumi.com/new",
+    "https://app.takosumi.com/install",
   );
+  expect(hostCenter.searchParams.get("git")).toBe(
+    "https://github.com/takos-inc/yurucommu.git",
+  );
+  expect(hostCenter.searchParams.get("path")).toBe("deploy/takoform-edge-v1");
   expect(hostCenter.searchParams.get("product")).toBe("yurucommu");
+  expect(hostCenter.searchParams.get("return_uri")).toBe("yurucommu://connect");
+  expect(hostCenter.searchParams.get("handoff_nonce")).toBe(
+    "nonce_0123456789ABCDEF",
+  );
 });
 
 test("Yurucommu mobile uses the shared foundation and public API contract", async () => {
