@@ -3,6 +3,9 @@ import {
   createDirectDeployHref,
   createFirstRunActions,
   createHostCenterHref,
+  createTakosumiAppConnectHref,
+  parseTakosumiConnectCallback,
+  takosumiAppHandoffFromSearch,
 } from "@takosjp/mobile-kit";
 import { productAdapter } from "../src/product.ts";
 
@@ -46,6 +49,44 @@ test("Yurucommu exposes manual, Cloudflare, and Takosumi setup paths", () => {
   expect(hostCenter.searchParams.get("handoff_nonce")).toBe(
     "nonce_0123456789ABCDEF",
   );
+
+  const handoff = takosumiAppHandoffFromSearch(hostCenter.search);
+  expect(handoff).toBeDefined();
+  const returnHref = createTakosumiAppConnectHref({
+    handoff: handoff!,
+    hostUrl: "https://commu.example/feed",
+    runId: "run_1",
+    capsuleId: "cap_1",
+  });
+  expect(returnHref).toBeDefined();
+  const verified = parseTakosumiConnectCallback({
+    callbackUrl: returnHref!,
+    adapter: productAdapter,
+    expectedNonce: "nonce_0123456789ABCDEF",
+    requireVerifiedNonce: true,
+  });
+  expect(verified.roundtripVerified).toBe(true);
+  expect(verified.payload.hostUrl).toBe("https://commu.example");
+  expect(verified.runId).toBe("run_1");
+  expect(verified.capsuleId).toBe("cap_1");
+
+  for (const spoofed of [
+    "takos://connect?host_url=https%3A%2F%2Fcommu.example&product=yurucommu&handoff_nonce=nonce_0123456789ABCDEF",
+    "yurucommu://connect?host_url=https%3A%2F%2Fcommu.example&product=takos&handoff_nonce=nonce_0123456789ABCDEF",
+    "yurucommu://connect?host_url=https%3A%2F%2Fcommu.example&host_url=https%3A%2F%2Fevil.example&handoff_nonce=nonce_0123456789ABCDEF",
+    "yurucommu://connect?host_url=http%3A%2F%2F127.0.0.1%3A8787&product=yurucommu&handoff_nonce=nonce_0123456789ABCDEF",
+  ]) {
+    expect(
+      () =>
+        parseTakosumiConnectCallback({
+          callbackUrl: spoofed,
+          adapter: productAdapter,
+          expectedNonce: "nonce_0123456789ABCDEF",
+          requireVerifiedNonce: true,
+        }),
+      spoofed,
+    ).toThrow();
+  }
 });
 
 test("Yurucommu mobile uses the shared foundation and public API contract", async () => {
