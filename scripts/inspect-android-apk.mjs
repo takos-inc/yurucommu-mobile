@@ -411,13 +411,18 @@ export async function inspectAndroidApk({
     report.issues.push("APK package or version does not match product source");
     return { ...report, ok: false };
   }
-  report.issues.push(
-    ...manifestIssues(
-      String(success(executable("aapt"), ["dump", "xmltree", file, "AndroidManifest.xml"])),
-      schemes,
-      { allowDebuggable },
-    ),
+  const manifestSource = String(
+    success(executable("aapt"), ["dump", "xmltree", file, "AndroidManifest.xml"]),
   );
+  report.issues.push(
+    ...manifestIssues(manifestSource, schemes, { allowDebuggable }),
+  );
+  const manifestIconAttr =
+    descendants(xmlTree(manifestSource), "application")[0]?.attrs["android:icon"];
+  const manifestIconRef =
+    typeof manifestIconAttr === "string"
+      ? /^@(0x[0-9a-f]+)$/iu.exec(manifestIconAttr)?.[1]
+      : undefined;
   const signed = command(executable("apksigner"), ["verify", "--verbose", file]);
   if (signed.status === 0) report.signature = "verified";
   else if (knownUnsigned(signed)) report.signature = "unsigned";
@@ -426,6 +431,13 @@ export async function inspectAndroidApk({
   const aligned = command(executable("zipalign"), ["-c", "-P", "16", "4", file]);
   if (aligned.status !== 0) report.issues.push("APK ZIP entries are not 16 KiB aligned");
   const entries = String(success(executable("aapt"), ["list", file])).split(/\r?\n/u).filter(Boolean);
+  let cachedResourcesDump;
+  const getResourcesDump = () => {
+    cachedResourcesDump ??= String(
+      success(executable("aapt"), ["dump", "--values", "resources", file]),
+    );
+    return cachedResourcesDump;
+  };
   const expectedLauncherIconPath = path.join(appDir, "src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png");
   const expectedForegroundIconPath = path.join(
     appDir,
@@ -434,10 +446,33 @@ export async function inspectAndroidApk({
   const applicationIcon640 = /^application-icon-640:'([^']+)'/mu.exec(badging)?.[1];
   const applicationIconAnydpi = /^application-icon-65534:'([^']+)'/mu.exec(badging)?.[1];
   const applicationDefaultIcon = /^application:[^\n]*\bicon='([^']+)'/mu.exec(badging)?.[1];
-  const referencedLauncher = safeResourceEntry(
-    applicationIcon640 ?? (applicationDefaultIcon?.endsWith(".png") ? applicationDefaultIcon : undefined),
+  let referencedLauncher = safeResourceEntry(
+    applicationIcon640?.endsWith(".png")
+      ? applicationIcon640
+      : applicationDefaultIcon?.endsWith(".png")
+        ? applicationDefaultIcon
+        : undefined,
     ".png",
   );
+  // On minSdk >= 26 APKs, aapt dump badging reports the anydpi-v26 adaptive XML
+  // for application-icon-640 too. Resolve the raster xxxhdpi PNG directly from
+  // the manifest's android:icon resource ID in resources.arsc.
+  if (
+    !referencedLauncher &&
+    manifestIconRef &&
+    (applicationIcon640?.endsWith(".xml") || applicationDefaultIcon?.endsWith(".xml"))
+  ) {
+    const resolvedRaster = resolveResourcePngEntries(
+      getResourcesDump(),
+      manifestIconRef,
+    ).filter(
+      (candidate) =>
+        Boolean(safeResourceEntry(candidate, ".png")) && entries.includes(candidate),
+    );
+    referencedLauncher = resolvedRaster.find((candidate) =>
+      /^res\/mipmap-xxxhdpi(?:-v\d+)?\/[^/]+\.png$/u.test(candidate),
+    );
+  }
   if (!referencedLauncher || !entries.includes(referencedLauncher)) {
     report.issues.push("APK referenced mipmap-xxxhdpi launcher icon is missing");
   } else {
@@ -453,9 +488,11 @@ export async function inspectAndroidApk({
     const adaptiveXml = safeResourceEntry(
       applicationIconAnydpi?.endsWith(".xml")
         ? applicationIconAnydpi
-        : applicationDefaultIcon?.endsWith(".xml")
-          ? applicationDefaultIcon
-          : undefined,
+        : applicationIcon640?.endsWith(".xml")
+          ? applicationIcon640
+          : applicationDefaultIcon?.endsWith(".xml")
+            ? applicationDefaultIcon
+            : undefined,
       ".xml",
     );
     if (!adaptiveXml || !entries.includes(adaptiveXml)) {
@@ -473,10 +510,10 @@ export async function inspectAndroidApk({
       if (typeof drawableRef === "string") {
         const refIdMatch = /^@(0x[0-9a-f]+)$/iu.exec(drawableRef);
         if (refIdMatch) {
-          const resourcesDump = String(
-            success(executable("aapt"), ["dump", "--values", "resources", file]),
-          );
-          const resolved = resolveResourcePngEntries(resourcesDump, refIdMatch[1]).filter((candidate) =>
+          const resolved = resolveResourcePngEntries(
+            getResourcesDump(),
+            refIdMatch[1],
+          ).filter((candidate) =>
             Boolean(safeResourceEntry(candidate, ".png")) && entries.includes(candidate),
           );
           foregroundEntry = resolved.find((candidate) =>

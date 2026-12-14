@@ -61,10 +61,14 @@ const defaultAdaptiveXml = `E: adaptive-icon
     A: android:drawable(0x01010199)=@0x7f05005a
 `;
 const defaultResourcesDump = `      config xxxhdpi-v4:
+        resource 0x7f0c0000 com.yurucommu:mipmap/ic_launcher: t=0x03 d=0x00000000 (s=0x0008 r=0x00)
+          (string8) "res/mipmap-xxxhdpi-v4/ic_launcher.png"
         resource 0x7f0c0001 com.yurucommu:mipmap/ic_launcher_foreground: t=0x03 d=0x00000001 (s=0x0008 r=0x00)
           (string8) "res/mipmap-xxxhdpi-v4/ic_launcher_foreground.png"
         resource 0x7f0c0002 com.yurucommu:mipmap/other_foreground: t=0x03 d=0x00000002 (s=0x0008 r=0x00)
           (string8) "res/mipmap-xxxhdpi-v4/other_foreground.png"
+        resource 0x7f0c0003 com.yurucommu:mipmap/other_launcher: t=0x03 d=0x00000003 (s=0x0008 r=0x00)
+          (string8) "res/mipmap-xxxhdpi-v4/other.png"
 `;
 const elf = "  Machine: AArch64\n  LOAD 0x000000 0x000000 0x000000 0x001000 0x001000 R E 0x4000\n";
 type Reply = { status: number; stdout: string | Buffer; stderr?: string };
@@ -258,6 +262,24 @@ test("missing or template launcher icons are rejected", async () => {
   expect(mismatchedReferenced.ok).toBe(false);
   expect(mismatchedReferenced.issues.join(" ")).toContain("other.png");
   expect(mismatchedReferenced.issues.join(" ")).toContain("other_foreground.png");
+
+  // minSdk >= 26 APKs report anydpi-v26 XML for application-icon-640 too; resolve via android:icon resource ID
+  const adaptiveBadging = defaultBadging.replace(
+    "application-icon-640:'res/mipmap-xxxhdpi-v4/ic_launcher.png'",
+    "application-icon-640:'res/mipmap-anydpi-v26/ic_launcher.xml'",
+  );
+  const adaptiveOk = await inspectAndroidApk(await fixture({ badging: adaptiveBadging }));
+  expect(adaptiveOk.ok).toBe(true);
+
+  const adaptiveWrongManifestIcon = await inspectAndroidApk(
+    await fixture({
+      badging: adaptiveBadging,
+      icons: `${defaultIconEntries}res/mipmap-xxxhdpi-v4/other.png\n`,
+      manifest: manifest.replace("@0x7f0c0000", "@0x7f0c0003"),
+    }),
+  );
+  expect(adaptiveWrongManifestIcon.ok).toBe(false);
+  expect(adaptiveWrongManifestIcon.issues.join(" ")).toContain("other.png");
 });
 
 test("wrong product metadata stops before archive extraction", async () => {
