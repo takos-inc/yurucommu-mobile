@@ -231,7 +231,7 @@ test("quality and native preflight deliver the same adopted Kit source", async (
     return /MOBILE_KIT_SOURCE_REF:\s*([a-f0-9]{40})/.exec(source)?.[1];
   }));
   expect(refs).toEqual([
-    "625351e027a328ef118507831efee2cd0c9b63cf",
-    "625351e027a328ef118507831efee2cd0c9b63cf",
+    "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2",
+    "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2",
   ]);
 });
