@@ -226,12 +226,52 @@ test("explicit startup retry reuses the product bridge after native Stronghold i
 });
 
 test("quality and native preflight deliver the same adopted Kit source", async () => {
-  const refs = await Promise.all(["ci.yml", "mobile-native-preflight.yml"].map(async (name) => {
-    const source = await Bun.file(new URL("../.github/workflows/" + name, import.meta.url)).text();
-    return /MOBILE_KIT_SOURCE_REF:\s*([a-f0-9]{40})/.exec(source)?.[1];
-  }));
-  expect(refs).toEqual([
-    "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2",
-    "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2",
-  ]);
+  type WorkflowDoc = {
+    env?: Record<string, string>;
+    jobs?: Record<
+      string,
+      { steps?: Array<{ uses?: string; with?: Record<string, unknown> }> }
+    >;
+  };
+  const parseYaml = (source: string) =>
+    (Bun as unknown as { YAML: { parse(text: string): WorkflowDoc } }).YAML.parse(
+      source,
+    );
+  const expectedKitRef = "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2";
+  const expectedCoreRef = "6e496f525e382fbfdb6e0752295caf2aca9d6f77";
+  const specs = [
+    { name: "ci.yml", jobId: "quality", checkCore: false },
+    { name: "mobile-native-preflight.yml", jobId: "repository-contract", checkCore: true },
+    { name: "native-preflight.yml", jobId: "preflight", checkCore: true },
+  ] as const;
+
+  for (const spec of specs) {
+    const source = await Bun.file(
+      new URL("../.github/workflows/" + spec.name, import.meta.url),
+    ).text();
+    const doc = parseYaml(source);
+    const steps = doc.jobs?.[spec.jobId]?.steps ?? [];
+    const findCheckout = (repository: string) =>
+      steps.find(
+        (step) =>
+          step.uses?.startsWith("actions/checkout@") &&
+          step.with?.repository === repository,
+      );
+
+    expect(doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
+    expect(findCheckout("tako0614/mobile-kit")?.with).toMatchObject({
+      ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
+      path: "mobile-kit",
+      "persist-credentials": false,
+    });
+
+    if (spec.checkCore) {
+      expect(doc.env?.YURUCOMMU_CORE_SOURCE_REF).toBe(expectedCoreRef);
+      expect(findCheckout("takos-inc/yurucommu-core")?.with).toMatchObject({
+        ref: "${{ env.YURUCOMMU_CORE_SOURCE_REF }}",
+        path: "yurucommu-core",
+        "persist-credentials": false,
+      });
+    }
+  }
 });
