@@ -32,8 +32,8 @@ This is a static inspection, not the native release or device gate.
 function processClient(file, args, binary = false) {
   const result = spawnSync(file, args, {
     encoding: binary ? null : "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: 30_000,
+    maxBuffer: 512 * 1024 * 1024,
+    timeout: 120_000,
     windowsHide: true,
   });
   if (result.error) throw new Error(`${path.basename(file)}: ${result.error.message}`);
