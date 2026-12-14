@@ -3,6 +3,7 @@ import { snapshotFeedSession } from "./feed-session.ts";
 import { uploadPostMedia, type MobileUploadedAttachment } from "./api.ts";
 import {
   loadMobileEditableProfile,
+  MobileProfileEditError,
   saveMobileProfile,
   changedProfileFields,
   profileForm,
@@ -62,6 +63,7 @@ export function createProfileEditController(options: {
     draft = empty();
   let loading = false,
     saving = false,
+    saveDispatched = false,
     needsReload = false,
     uncertain = false,
     error = "",
@@ -70,6 +72,7 @@ export function createProfileEditController(options: {
     pending: AbortController | undefined;
   let attempted:
     { draft: MobileProfileForm; patch: MobileProfilePatch } | undefined;
+  let attemptedVersions: Record<keyof MobileProfileForm, number> | undefined;
   const uploads: Partial<Record<ImageKey, Upload>> = {},
     files: Partial<Record<ImageKey, File>> = {},
     uploaded: Partial<Record<ImageKey, MobileUploadedAttachment>> = {},
@@ -159,32 +162,53 @@ export function createProfileEditController(options: {
   function pause() {
     recoveryReviewed = false;
     invalidReview = undefined;
-    if (recoveryLoaded && !recoveryInvalid && savedRecoveryRevision !== recoveryRevision) void flushRecovery();
     clearTimeout(recoveryTimer); recoveryTimer = undefined;
+    const wasDispatched = saveDispatched;
+    saveDispatched = false;
     generation++;
     pending?.abort();
     pending = undefined;
     stopImages();
     if (loading || saving) {
-      needsReload = true;
-      error = saving
-        ? "保存結果が不明です。現在の保存状態を確認してください。"
-        : "プロフィールの読み込みを中断しました。";
+      if (saving && !wasDispatched) {
+        attempted = undefined;
+        attemptedVersions = undefined;
+        uncertain = false;
+        if (options.recovery && recoveryLoaded) recoveryRevision++;
+        error = "プロフィールの保存を中断しました。";
+      } else {
+        needsReload = true;
+        if (saving) uncertain = true;
+        error = saving
+          ? "保存結果が不明です。現在の保存状態を確認してください。"
+          : "プロフィールの読み込みを中断しました。";
+      }
     }
     loading = false;
     saving = false;
     visible = false;
+    if (recoveryLoaded && !recoveryInvalid && savedRecoveryRevision !== recoveryRevision) void flushRecovery();
     publish();
   }
   function merge(
     actor: MobileProfile,
     resetVersions?: Record<keyof MobileProfileForm, number>,
     attempt = attempted,
+    editedSince?: Record<keyof MobileProfileForm, number>,
   ) {
     const previous = base ? profileForm(base) : null,
       next = profileForm(actor),
       kept = copy(draft);
     for (const key of profileFormKeys) {
+      if (editedSince && fieldVersions[key] !== editedSince[key]) continue;
+      if (
+        !resetVersions &&
+        attempt &&
+        key in attempt.patch &&
+        attemptedVersions &&
+        fieldVersions[key] !== attemptedVersions[key]
+      )
+        continue;
       if (
         resetVersions
           ? fieldVersions[key] === resetVersions[key]
@@ -218,7 +242,8 @@ export function createProfileEditController(options: {
   }
   async function read(reset = false): Promise<boolean> {
     if (!live() || !actorId || loading || saving || imageBusy() || reviewingInvalid || discardingInvalid) return false;
-    const resetVersions = reset ? { ...fieldVersions } : undefined;
+    const readVersions = { ...fieldVersions };
+    const resetVersions = reset ? readVersions : undefined;
     const owner = ++generation,
       abort = new AbortController(),
       recovering = uncertain;
@@ -252,9 +277,16 @@ export function createProfileEditController(options: {
           restoredSaved = !!saved;
           base = actor; draft = profileForm(actor);
           if (saved) for (const key of profileFormKeys) {
-            if (!same(saved.draft[key], saved.base[key])) Object.assign(draft, { [key]: saved.draft[key] });
+            if (
+              !same(saved.draft[key], saved.base[key]) ||
+              (saved.attempted &&
+                key in saved.attempted.patch &&
+                !same(saved.draft[key], saved.attempted.draft[key]))
+            ) {
+              Object.assign(draft, { [key]: saved.draft[key] });
+            }
           }
-          if (saved) { attempted = saved.attempted; recoveryReviewBase = copy(saved.base); }
+          if (saved) { attempted = saved.attempted; attemptedVersions = undefined; recoveryReviewBase = copy(saved.base); }
           for (const key of ["icon_url", "header_url"] as const) {
             const image = saved?.images?.[key]; if (!image) continue;
             if (image.phase === "ready" && profileForm(actor)[key] === image.upload.url) {
@@ -278,7 +310,7 @@ export function createProfileEditController(options: {
           if (saved !== null) throw new ProfileRecoveryError("changed");
           recoveryInvalid = false; recoveryError = "";
         }
-        merge(actor, resetVersions);
+        merge(actor, resetVersions, attempted, reset ? undefined : readVersions);
       }
       loading = false;
       if (options.recovery) {
@@ -289,7 +321,7 @@ export function createProfileEditController(options: {
         if (attempted || recoveryConflicts.length) recoveryReviewBase ??= before && copy(before);
         else recoveryReviewBase = undefined;
         uncertain = !!attempted; needsReload = !!attempted || recoveryConflicts.length > 0; recoveryReviewed = needsReload && !firstRecoveryRead;
-      } else { attempted = undefined; needsReload = false; uncertain = false; }
+      } else { attempted = undefined; attemptedVersions = undefined; needsReload = false; uncertain = false; }
       message = getState().dirty
         ? "現在の保存状態を確認しました。入力中の変更はまだ保存されていません。"
         : "現在の保存状態を確認しました。";
@@ -326,21 +358,24 @@ export function createProfileEditController(options: {
   async function save(): Promise<boolean> {
     if (!getState().canSave || !actorId) return false;
     const changes = patch(),
+      savedVersions = { ...fieldVersions },
       owner = ++generation,
       abort = new AbortController();
     const submittedImages = (["icon_url", "header_url"] as const).flatMap(key => {
       const receipt = uploaded[key]; return receipt && changes[key] === receipt.url ? [{ key, receipt: { ...receipt } }] : [];
     });
     attempted = { draft: copy(draft), patch: changes };
+    attemptedVersions = { ...savedVersions };
     pending = abort;
     saving = true;
-    uncertain = true;
+    saveDispatched = false;
     error = "";
     message = "";
     refreshError = "";
     publish();
     if (!current(owner)) return false;
-    let dispatched = false;
+    let checkpointed = false,
+      dispatched = false;
     try {
       if (options.recovery) {
         changedRecovery();
@@ -355,17 +390,26 @@ export function createProfileEditController(options: {
           throw new Error("画像の有効期限が切れています。プロフィールは変更していません。");
         }
       }
-      dispatched = true;
+      checkpointed = true;
       const actor = await saveMobileProfile(
         session,
         actorId,
         changes,
         abort.signal,
+        () => {
+          dispatched = true;
+          if (current(owner) && pending === abort) {
+            saveDispatched = true;
+            uncertain = true;
+          }
+        },
       );
       if (!current(owner)) return false;
-      merge(actor);
+      merge(actor, savedVersions);
       attempted = undefined;
+      attemptedVersions = undefined;
       saving = false;
+      saveDispatched = false;
       uncertain = false;
       needsReload = false;
       message = getState().dirty
@@ -379,16 +423,38 @@ export function createProfileEditController(options: {
       await refresh(owner);
     } catch (cause) {
       if (current(owner)) {
+        const isUncertain =
+          checkpointed &&
+          (dispatched ||
+            !(
+              cause instanceof MobileProfileEditError &&
+              cause.outcome === "not_applied"
+            ));
         saving = false;
-        needsReload = dispatched;
-        if (!dispatched) { attempted = undefined; uncertain = false; }
-        error = dispatched ? `保存結果を確認できませんでした。状態を確認してから操作してください。 ${cause instanceof Error ? cause.message : "通信エラー"}`
-          : "プロフィール変更前の安全な保存を確認できませんでした。入力を保持しています。";
-        if (options.recovery) { changedRecovery(); if (dispatched || !recoveryError) await flushRecovery(); }
+        saveDispatched = false;
+        needsReload = isUncertain;
+        if (!isUncertain) {
+          attempted = undefined;
+          attemptedVersions = undefined;
+          uncertain = false;
+        } else {
+          uncertain = true;
+        }
+        error = !checkpointed
+          ? "プロフィール変更前の安全な保存を確認できませんでした。入力を保持しています。"
+          : isUncertain
+            ? `保存結果を確認できませんでした。状態を確認してから操作してください。 ${cause instanceof Error ? cause.message : "通信エラー"}`
+            : cause instanceof Error
+              ? cause.message
+              : "プロフィールを保存できませんでした。";
+        if (options.recovery) { changedRecovery(); if (checkpointed || !recoveryError) await flushRecovery(); }
         publish();
       }
     } finally {
-      if (pending === abort) pending = undefined;
+      if (pending === abort) {
+        pending = undefined;
+        saveDispatched = false;
+      }
     }
     return current(owner);
   }
@@ -484,12 +550,21 @@ export function createProfileEditController(options: {
   }
   function dispose() {
     if (disposed) return;
-    if (recoveryLoaded && !recoveryError && savedRecoveryRevision !== recoveryRevision) void flushRecovery();
+    if (saving && !saveDispatched) {
+      attempted = undefined;
+      attemptedVersions = undefined;
+      uncertain = false;
+      if (options.recovery && recoveryLoaded) recoveryRevision++;
+    }
+    if (recoveryLoaded && !recoveryError && !recoveryInvalid && savedRecoveryRevision !== recoveryRevision) void flushRecovery();
     clearTimeout(recoveryTimer); recoveryTimer = undefined;
     disposed = true;
     invalidReview = undefined;
     generation++;
     pending?.abort();
+    pending = undefined;
+    saving = false;
+    saveDispatched = false;
     stopImages();
     base = null;
     draft = empty();
@@ -498,6 +573,7 @@ export function createProfileEditController(options: {
       delete uploaded[key];
     }
     attempted = undefined;
+    attemptedVersions = undefined;
   }
   return {
     getState,
@@ -567,7 +643,7 @@ export function createProfileEditController(options: {
     const owner = generation; confirmingRecovery = true;
     try {
       if (await flushRecovery() && current(owner)) {
-        attempted = undefined; uncertain = false; needsReload = false; recoveryReviewed = false; recoveryReviewBase = undefined; recoveryConflicts = [];
+        attempted = undefined; attemptedVersions = undefined; uncertain = false; needsReload = false; recoveryReviewed = false; recoveryReviewBase = undefined; recoveryConflicts = [];
         message = "現在の保存状態と元の変更を確認しました。新しい入力はまだ保存していません。";
       }
     } finally { confirmingRecovery = false; publish(); }

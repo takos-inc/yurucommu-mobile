@@ -22,6 +22,7 @@ export function inspectAndroidApk(options: {
   buildTools: string;
   readelf?: string;
   requireSigned?: boolean;
+  allowDebuggable?: boolean;
   run?: (file: string, args: string[], binary?: boolean) => ProcessResult;
 }): Promise<ApkInspection>;
 

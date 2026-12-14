@@ -53,7 +53,7 @@
   cursor: pointer;
 }
 .composer-file-picker:focus-within {
-  outline: 2px solid #3b82f6;
+  outline: 2px solid var(--accent-text);
   outline-offset: 3px;
 }
 .composer-file-picker.is-disabled {
@@ -93,8 +93,8 @@
   --shell-bg: #0a0a0a; /* neutral-950, matches web `bg-neutral-950` */
   --shell-card: #171717; /* neutral-900 */
   --shell-text: #f5f5f5; /* neutral-100 */
-  --shell-muted: #a3a3a3; /* neutral-400 */
-  --shell-subtle: #737373; /* neutral-500 */
+  --shell-muted: #b5b5b5; /* >= 7.8:1 on #1f1f1f and #171717 */
+  --shell-subtle: #9ca3af; /* gray-400, >= 6.4:1 on #1f1f1f and >= 7.0:1 on #171717 */
   --shell-strong: #fafafa; /* neutral-50 */
   --shell-label: #e5e5e5; /* neutral-200 */
   --shell-border: #262626; /* neutral-800 */
@@ -102,6 +102,13 @@
   --shell-control-border: #404040;
   --shell-metric-border: #262626;
   --shell-soft: #1f1f1f;
+  --accent-text: #60a5fa; /* blue-400, >= 6.4:1 on dark surfaces */
+}
+.eyebrow,
+.metrics span,
+.setup-choice-icon-manual,
+.scan-button {
+  color: var(--accent-text);
 }
 body {
   background:
@@ -217,7 +224,7 @@ body {
   gap: 10px;
 }
 .notification-unread {
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 0.8rem;
 }
 
@@ -269,7 +276,7 @@ body {
   height: 20px;
   margin: 0;
   padding: 0;
-  accent-color: #3b82f6;
+  accent-color: var(--accent, #2563eb);
 }
 .profile-editor fieldset {
   padding: 14px;

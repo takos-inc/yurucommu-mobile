@@ -19,9 +19,9 @@ export const productAdapter: MobileProductAdapter = {
   directDeployDescription: "Cloudflareへ直接デプロイして接続する",
   urlPlaceholder: "https://your-yurucommu.example",
   primaryActionLabel: "つなぐ",
-  // Single Yurucommu brand accent, kept equal to `--accent` in
-  // `yurucommu/src/styles.css` (blue-500) so mobile and web agree.
-  accentColor: "#3b82f6",
+  // Single Yurucommu brand accent (blue-600) achieving >= 4.5:1 WCAG AA
+  // contrast with white text on primary buttons and active segmented controls.
+  accentColor: "#2563eb",
   mobileScheme: "yurucommu",
   // A link for another saved server shows it and waits for the user to
   // switch; it never changes the account in use by itself.

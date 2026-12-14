@@ -140,8 +140,11 @@ export function createProfileController(options: {
           state.actor.ap_id === editor.getActorId()),
       onChange: () => {
         const visible = editor?.getState().visible ?? false;
-        if (visible && !profileEditorVisible) postController.pause();
-        profileEditorVisible = visible;changed();
+        const wasVisible = profileEditorVisible;
+        if (visible && !wasVisible) postController.pause();
+        profileEditorVisible = visible;
+        if (!visible && wasVisible) postController.resume();
+        changed();
       },
       confirmDiscard: options.confirmDiscardProfile,
       onReceipt: (actor) => {

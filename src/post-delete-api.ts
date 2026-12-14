@@ -1,7 +1,6 @@
 import type { MobileSession } from "@takosjp/mobile-kit";
-import { apiFetch } from "@takosjp/yurucommu-api";
 import { snapshotFeedSession } from "./feed-session.ts";
-import { readMobileResponseJson, withMobileApiTransport } from "./api.ts";
+import { readMobileResponseJson, mobileApiRequest } from "./api.ts";
 import { validMobileActorApId } from "./profile-api.ts";
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -33,10 +32,11 @@ export async function deleteMobileOwnPost(
   const deadline = setTimeout(() => owned.abort(Error("削除の結果を時間内に確認できませんでした。")), 15_000);
   const request = (path: string, method = "GET") => {
     owned.signal.throwIfAborted();
-    return withMobileApiTransport(selected, () => apiFetch(path, {
-      method, signal: owned.signal, timeoutMs: 0,
-      credentials: "omit", redirect: "error", cache: "no-store",
-    }));
+    return mobileApiRequest(selected, path, {
+      method,
+      signal: owned.signal,
+      timeoutMs: 0,
+    });
   };
   let dispatched = false;
   try {

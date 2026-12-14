@@ -1,6 +1,7 @@
 package jp.takos.mobile.push
 
 import app.tauri.plugin.JSObject
+import java.util.WeakHashMap
 
 internal const val EVENT_NOTIFICATION_RECEIVED = "notification-received"
 internal const val EVENT_NOTIFICATION_TAPPED = "notification-tapped"
@@ -9,7 +10,8 @@ internal const val EVENT_TOKEN_REFRESH = "token-refresh"
 private const val MAX_PENDING_EVENTS = 32
 
 internal object MobilePushRuntime {
-    private val activatedEvents = mutableSetOf<String>()
+    private val pluginActivatedEvents =
+        WeakHashMap<MobilePushPlugin, MutableSet<String>>()
     private val pendingEvents = mutableMapOf<String, ArrayDeque<JSObject>>()
     private var plugin: MobilePushPlugin? = null
     private var registrationEnabled = false
@@ -43,18 +45,24 @@ internal object MobilePushRuntime {
 
     @Synchronized
     fun attach(next: MobilePushPlugin) {
-        plugin = next
+        if (plugin !== next) {
+            plugin?.let { pluginActivatedEvents.remove(it) }
+            plugin = next
+        }
     }
 
     @Synchronized
     fun detach(current: MobilePushPlugin) {
+        pluginActivatedEvents.remove(current)
         if (plugin === current) plugin = null
     }
 
     fun publish(event: String, payload: JSObject) {
         val target = synchronized(this) {
             val current = plugin
-            if (event in activatedEvents) {
+            val activatedEvents =
+                current?.let { pluginActivatedEvents[it] } ?: emptySet()
+            if (current != null && event in activatedEvents) {
                 current
             } else {
                 enqueue(event, payload)
@@ -66,19 +74,25 @@ internal object MobilePushRuntime {
 
     fun activate(event: String, current: MobilePushPlugin) {
         val pending = synchronized(this) {
-            plugin = current
-            activatedEvents.add(event)
+            if (plugin !== current) {
+                plugin?.let { pluginActivatedEvents.remove(it) }
+                plugin = current
+            }
+            pluginActivatedEvents.getOrPut(current) { mutableSetOf() }.add(event)
             pendingEvents.remove(event)?.toList().orEmpty()
         }
         for (payload in pending) current.emit(event, payload)
     }
 
     @Synchronized
-    fun deactivate(event: String) {
+    fun deactivate(event: String, current: MobilePushPlugin) {
         // Tauri's listener registry is authoritative. Keep this event behind
-        // the activation barrier so events from a signed-out session are
-        // dropped instead of being flushed into the next session.
-        activatedEvents.add(event)
+        // this plugin instance's activation barrier so events from a
+        // signed-out session are dropped instead of being flushed into the
+        // next session, while allowing a replacement Activity/WebView to
+        // buffer launch events until its own listener activates.
+        if (plugin !== current) return
+        pluginActivatedEvents.getOrPut(current) { mutableSetOf() }.add(event)
         pendingEvents.remove(event)
     }
 

@@ -1,6 +1,7 @@
 import { canSubmitMobileText, type MobileSession } from "@takosjp/mobile-kit";
 import {
   createPost,
+  MobileCreatePostError,
   uploadPostMedia,
   validateMobileUpload,
   type MobileUploadedAttachment,
@@ -65,6 +66,7 @@ export function createFeedController(options: {
   let audienceConfirmed =
     !replyTarget || replyTarget.visibility !== "followers";
   let sending = false;
+  let postDispatched = false;
   let error = "";
   let status = "";
   let refreshError = "";
@@ -76,6 +78,7 @@ export function createFeedController(options: {
   let sendIntent: FeedRecoveryIntent | undefined, confirmingIntent: string | undefined;
   let recoveryReviewed = false, checkingOutcome = false;
   let recoveryInvalid = false, reviewingInvalid = false, discardingInvalid = false, invalidDiscardPending = false, invalidReviewEpoch = 0;
+  let discardingDraft = false;
   let invalidResolution: Promise<boolean> | undefined;
   let invalidReview: { value: FeedInvalidRecoveryReview; port: NonNullable<typeof options.recovery>; authority: number; revision: number } | undefined;
 
@@ -105,6 +108,7 @@ export function createFeedController(options: {
         reviewingInvalid, discardingInvalid, invalidReview: !!invalidReview, discardPending: invalidDiscardPending } : undefined,
       ...(replyTarget ? { replyAudienceNeedsChoice: !audienceConfirmed, replyContextChanged: !!previousReplyTarget } : {}),
       canSubmit:
+        !discardingDraft &&
         !previousReplyTarget &&
         (!options.recovery || (recoveryLoaded && !recoveryRetired && !recoveryError && !sendIntent && !confirmingIntent && !invalidDiscardPending && !invalidReview && !reviewingInvalid && !discardingInvalid)) &&
         audienceConfirmed &&
@@ -169,7 +173,8 @@ export function createFeedController(options: {
     if (recoveryLoad) return recoveryLoad;
     const expected = authority;
     recoveryError = "";
-    recoveryLoad = (async () => {
+    let currentLoad: Promise<void> | undefined;
+    currentLoad = (async () => {
       try {
         const saved = await options.recovery!.load!();
         if (!active(expected) || recoveryRetired) return;
@@ -181,9 +186,55 @@ export function createFeedController(options: {
           recoveryError = "保存した投稿下書きを確認できませんでした。再確認するまで保存・送信を待機します。";
         }
       }
-      finally { if (active(expected)) { recoveryLoad = undefined; publish(); } }
+      finally {
+        if (recoveryLoad === currentLoad) recoveryLoad = undefined;
+        if (active(expected)) publish();
+      }
     })();
-    publish(); return recoveryLoad;
+    recoveryLoad = currentLoad;
+    publish(); return currentLoad;
+  }
+  function flushPendingRecoverySnapshot() {
+    clearTimeout(recoveryTimer);
+    recoveryTimer = undefined;
+    if (
+      !options.recovery ||
+      !recoveryLoaded ||
+      recoveryRetired ||
+      recoveryError ||
+      reviewingInvalid ||
+      discardingInvalid ||
+      discardingDraft ||
+      invalidDiscardPending ||
+      savedRecoveryRevision === recoveryRevision
+    )
+      return;
+    const expected = authority;
+    const revision = recoveryRevision;
+    const snap = recoverySnapshot();
+    recoverySaving++;
+    void options.recovery
+      .save(snap)
+      .then(
+        () => {
+          if (!disposed && !recoveryRetired && authority === expected) {
+            savedRecoveryRevision = Math.max(savedRecoveryRevision, revision);
+          }
+        },
+        (cause) => {
+          if (!disposed && !recoveryRetired && authority === expected) {
+            recoveryInvalid ||=
+              cause instanceof FeedRecoveryError &&
+              cause.code === "invalid-data";
+            recoveryError =
+              "投稿下書きの保存を確認できませんでした。保存を再試行してください。";
+          }
+        },
+      )
+      .finally(() => {
+        recoverySaving--;
+        publish();
+      });
   }
   async function checkpointRecovery(expected: number) {
     if (!options.recovery) return;
@@ -198,7 +249,7 @@ export function createFeedController(options: {
   }
   async function persistRecovery(): Promise<boolean> {
     clearTimeout(recoveryTimer); recoveryTimer = undefined;
-    if (!options.recovery || recoveryRetired || !active(authority) || reviewingInvalid || discardingInvalid) return false;
+    if (!options.recovery || recoveryRetired || !active(authority) || reviewingInvalid || discardingInvalid || discardingDraft) return false;
     if (invalidDiscardPending && !await finishInvalidDiscard()) return false;
     if (!recoveryLoaded) await restoreRecovery();
     if (!recoveryLoaded || recoveryRetired || !active(authority)) return false;
@@ -217,7 +268,7 @@ export function createFeedController(options: {
   function changedRecovery() {
     recoveryRevision++;
     invalidReview = undefined;
-    if (!options.recovery || !recoveryLoaded || recoveryRetired || recoveryError || !active(authority)) return;
+    if (!options.recovery || !recoveryLoaded || recoveryRetired || recoveryError || discardingDraft || !active(authority)) return;
     clearTimeout(recoveryTimer); recoveryTimer = setTimeout(() => { recoveryTimer = undefined; void flushRecovery(); }, 150);
   }
   async function reviewRecoveryOutcome() {
@@ -314,7 +365,7 @@ export function createFeedController(options: {
   }
 
   function setDraft(value: string) {
-    if (!active(authority) || !recoveryLoaded || value === content) return;
+    if (!active(authority) || !recoveryLoaded || discardingDraft || value === content) return;
     content = value;
     draftRevision += 1;
     changedRecovery();
@@ -322,7 +373,7 @@ export function createFeedController(options: {
   }
 
   function setVisibility(value: FeedVisibility) {
-    if (!active(authority) || !recoveryLoaded || previousReplyTarget) return;
+    if (!active(authority) || !recoveryLoaded || discardingDraft || previousReplyTarget) return;
     if (
       replyTarget &&
       (replyTarget.visibility !== "followers" ||
@@ -337,8 +388,115 @@ export function createFeedController(options: {
     publish();
   }
 
+  async function discardDraft(): Promise<boolean> {
+    if (disposed || recoveryRetired || discardingDraft) return false;
+    if (options.recovery && (!recoveryLoaded || recoveryInvalid || invalidDiscardPending)) {
+      return false;
+    }
+    discardingDraft = true;
+    clearTimeout(recoveryTimer);
+    recoveryTimer = undefined;
+    // Retire in-flight sends and uploads before deleting persisted recovery so
+    // no late upload completion can schedule another save and resurrect discarded
+    // text or attachments.
+    authority += 1;
+    sendRevision += 1;
+    pump = undefined;
+    let retainedIntent = sendIntent;
+    if (sending) {
+      const wasDispatched = postDispatched;
+      postAbort?.abort();
+      postAbort = undefined;
+      sending = false;
+      postDispatched = false;
+      retainedIntent =
+        wasDispatched && sendIntent
+          ? { ...sendIntent, phase: "uncertain" }
+          : undefined;
+    }
+    for (const entry of attachments.values()) {
+      if (entry.view.phase !== "uploading" && entry.view.phase !== "queued") continue;
+      entry.abort?.abort();
+      entry.abort = undefined;
+      entry.uploaded = undefined;
+      entry.view = {
+        ...entry.view,
+        phase: "error",
+        error: "アップロードを中断しました。結果を確認してから再アップロードしてください。",
+      };
+    }
+    const baseTarget = previousReplyTarget ?? replyTarget;
+    const nextVisibility: FeedVisibility = baseTarget?.visibility ?? "public";
+    const nextAudienceConfirmed =
+      !baseTarget || baseTarget.visibility !== "followers";
+    const expected = authority;
+    try {
+      if (
+        options.recovery &&
+        recoveryLoaded &&
+        !recoveryInvalid &&
+        !invalidDiscardPending
+      ) {
+        const discardedSnapshot: FeedRecoverySnapshot = {
+          content: "",
+          visibility: nextVisibility,
+          attachments: [],
+          ...(replyTarget && baseTarget
+            ? {
+                reply: {
+                  target: { ...baseTarget },
+                  audienceConfirmed: nextAudienceConfirmed,
+                },
+              }
+            : {}),
+          ...(retainedIntent
+            ? {
+                intent: {
+                  ...retainedIntent,
+                  media: retainedIntent.media.map((item) => ({ ...item })),
+                },
+              }
+            : {}),
+        };
+        recoverySaving++;
+        publish();
+        try {
+          await options.recovery.save(discardedSnapshot);
+          if (disposed || recoveryRetired || authority !== expected) return false;
+        } catch (cause) {
+          if (!disposed && !recoveryRetired) {
+            recoveryInvalid ||=
+              cause instanceof FeedRecoveryError && cause.code === "invalid-data";
+            recoveryError =
+              "投稿下書きの破棄を確認できませんでした。再試行してください。";
+          }
+          return false;
+        } finally {
+          recoverySaving--;
+        }
+        recoveryRevision += 1;
+        savedRecoveryRevision = recoveryRevision;
+        recoveryError = "";
+      }
+      content = "";
+      clearAttachments();
+      attachmentError = "";
+      visibility = nextVisibility;
+      audienceConfirmed = nextAudienceConfirmed;
+      sendIntent = retainedIntent;
+      if (!sendIntent) error = "";
+      status = "";
+      refreshError = "";
+      draftRevision += 1;
+      return true;
+    } finally {
+      discardingDraft = false;
+      if (!disposed) publish();
+    }
+  }
+
   function clearDraft() {
-    if (!active(authority)) return;
+    if (!active(authority) || discardingDraft) return;
     content = "";
     clearAttachments();
     attachmentError = "";
@@ -358,7 +516,7 @@ export function createFeedController(options: {
   }
 
   function removeAttachment(id: number) {
-    if (!active(authority)) return;
+    if (!active(authority) || discardingDraft) return;
     const entry = attachments.get(id);
     if (!entry) return;
     attachments.delete(id);
@@ -416,7 +574,7 @@ export function createFeedController(options: {
   }
 
   function addFiles(files: readonly File[]): Promise<void> {
-    if (!active(authority) || !recoveryLoaded || !files.length || reviewingInvalid || discardingInvalid || invalidDiscardPending) return Promise.resolve();
+    if (!active(authority) || !recoveryLoaded || discardingDraft || !files.length || reviewingInvalid || discardingInvalid || invalidDiscardPending) return Promise.resolve();
     if (attachments.size + files.length > MAX_MOBILE_ATTACHMENTS) {
       attachmentError = `添付は${MAX_MOBILE_ATTACHMENTS}件までです。`;
       publish();
@@ -458,7 +616,7 @@ export function createFeedController(options: {
   }
 
   function retryAttachment(id: number): Promise<void> {
-    if (!active(authority) || reviewingInvalid || discardingInvalid || invalidDiscardPending) return Promise.resolve();
+    if (!active(authority) || discardingDraft || reviewingInvalid || discardingInvalid || invalidDiscardPending) return Promise.resolve();
     const entry = attachments.get(id);
     if (!entry || entry.view.phase !== "error" || !entry.file) return Promise.resolve();
     entry.view = { ...entry.view, phase: "queued", error: undefined };
@@ -504,11 +662,12 @@ export function createFeedController(options: {
     const requestAbort = new AbortController();
     postAbort = requestAbort;
     sending = true;
+    postDispatched = false;
     error = "";
     status = "";
     refreshError = "";
     publish();
-    let accepted = false, dispatched = false;
+    let accepted = false, checkpointed = false, dispatched = false;
     // This ID correlates local work within the incarnation; it is never a server idempotency key.
     const originalIntent: FeedRecoveryIntent = { id: "local-" + attempt, phase: "pending", content: submittedContent,
       visibility: submittedVisibility, media: submittedMedia.map(item => ({ ...item })),
@@ -529,7 +688,7 @@ export function createFeedController(options: {
           throw new Error("添付の有効期限が切れました。再アップロードしてください。");
         }
       }
-      dispatched = true;
+      checkpointed = true;
       await createPost(
         submittedSession,
         submittedContent,
@@ -537,6 +696,12 @@ export function createFeedController(options: {
         submittedMedia,
         requestAbort.signal,
         submittedReplyTarget,
+        () => {
+          dispatched = true;
+          if (active(expected) && postAbort === requestAbort) {
+            postDispatched = true;
+          }
+        },
       );
       if (!active(expected)) return;
       accepted = true; sendIntent = undefined; recoveryRevision++;
@@ -560,33 +725,43 @@ export function createFeedController(options: {
         cause instanceof Error
           ? cause.message
           : "投稿の結果を確認できませんでした。";
+      const notApplied =
+        !checkpointed ||
+        !dispatched ||
+        (cause instanceof MobileCreatePostError &&
+          cause.outcome === "not_applied");
       if (options.recovery) {
-        sendIntent = dispatched ? { ...originalIntent, phase: "uncertain" } : undefined;
+        sendIntent = !notApplied ? { ...originalIntent, phase: "uncertain" } : undefined;
         recoveryRevision++;
-        if (!dispatched) recoveryError = "投稿前の保存または添付の確認が必要です。保存を再試行してください。";
+        if (!checkpointed) recoveryError = "投稿前の保存または添付の確認が必要です。保存を再試行してください。";
       }
       // A network or malformed acknowledgment can follow a committed POST.
       // Keep the draft and never infer that retrying the mutation is safe.
-      if (!error.includes("再送する前に")) {
+      if (!notApplied && !error.includes("再送する前に")) {
         error += options.replyTo
           ? " 再送する前に返信一覧を確認してください。"
           : " 再送する前にフィードを確認してください。";
       }
     } finally {
-      if (postAbort === requestAbort) postAbort = undefined;
+      if (postAbort === requestAbort) {
+        postAbort = undefined;
+        postDispatched = false;
+      }
       if (active(expected)) {
         sending = false;
-        if (dispatched && options.recovery) await persistRecovery();
+        if (checkpointed && options.recovery) await persistRecovery();
         publish();
       }
     }
     if (accepted && active(expected)) {
       try {
         await options.refreshHome();
-      } catch {
+      } catch (cause) {
         if (active(expected) && sendRevision === attempt) {
           refreshError = options.replyTo
-            ? "返信は送信済みです。返信一覧を更新できませんでした。"
+            ? cause instanceof Error && cause.message.startsWith("返信は送信済みです。")
+              ? cause.message
+              : "返信は送信済みです。返信一覧を更新できませんでした。"
             : "投稿は送信済みです。フィードを更新できませんでした。";
           publish();
         }
@@ -598,16 +773,21 @@ export function createFeedController(options: {
   // requests, not content; abort is never a promise of server-side rollback.
   function pause() {
     if (disposed) return;
+    const wasActive = active(authority);
     invalidReview = undefined; recoveryReviewed = false;
     const wasSending = sending;
+    const wasDispatched = postDispatched;
     authority += 1;
     if (!recoveryLoaded) recoveryLoad = undefined;
     postAbort?.abort();
     postAbort = undefined;
+    postDispatched = false;
     pump = undefined;
+    let interruptedUploads = false;
     for (const entry of attachments.values()) {
       if (entry.view.phase !== "uploading" && entry.view.phase !== "queued")
         continue;
+      interruptedUploads = true;
       entry.abort?.abort();
       entry.abort = undefined;
       entry.uploaded = undefined;
@@ -619,14 +799,24 @@ export function createFeedController(options: {
       };
     }
     sending = false;
-    if (wasSending)
-      error = "送信結果が不明です。返信一覧を確認してから再送してください。";
+    if (wasSending) {
+      if (wasDispatched) {
+        if (sendIntent) sendIntent = { ...sendIntent, phase: "uncertain" };
+        error = "送信結果が不明です。返信一覧を確認してから再送してください。";
+      } else {
+        sendIntent = undefined;
+        error = "送信を中断しました。返信は送信していません。";
+      }
+    }
     status = "";
     refreshError = "";
     sendRevision += 1;
     // Before restore completes, pausing a read is not a user draft edit.
-    if (recoveryLoaded) draftRevision += 1;
-    changedRecovery();
+    if (recoveryLoaded && (wasSending || interruptedUploads)) {
+      draftRevision += 1;
+      recoveryRevision += 1;
+    }
+    if (wasActive) flushPendingRecoverySnapshot();
     publish();
   }
 
@@ -666,6 +856,7 @@ export function createFeedController(options: {
     authority += 1;
     postAbort?.abort();
     postAbort = undefined;
+    postDispatched = false;
     clearAttachments();
     pump = undefined;
     sendRevision += 1;
@@ -683,12 +874,22 @@ export function createFeedController(options: {
   }
 
   function dispose() {
-    if (options.recovery && recoveryLoaded && !recoveryRetired && !recoveryError && savedRecoveryRevision !== recoveryRevision) void flushRecovery();
+    if (disposed) return;
+    if (sending) {
+      if (postDispatched) {
+        if (sendIntent) sendIntent = { ...sendIntent, phase: "uncertain" };
+      } else {
+        sendIntent = undefined;
+      }
+      if (recoveryLoaded) recoveryRevision += 1;
+    }
+    flushPendingRecoverySnapshot();
     clearTimeout(recoveryTimer); recoveryTimer = undefined;
     disposed = true;
     invalidReview = undefined; invalidReviewEpoch++;
     postAbort?.abort();
     postAbort = undefined;
+    postDispatched = false;
     clearAttachments();
     pump = undefined;
     authority += 1;
@@ -704,6 +905,7 @@ export function createFeedController(options: {
     setDraft,
     setVisibility,
     clearDraft,
+    discardDraft,
     addFiles,
     removeAttachment,
     retryAttachment,

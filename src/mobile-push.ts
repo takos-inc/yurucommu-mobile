@@ -22,9 +22,93 @@ const defaultAdapters: ProductMobilePushTauriAdapters = {
   addPluginListener,
 };
 
+type PushListenerHandle = { readonly unregister: () => Promise<void> };
+type PendingUnlistenEntry = {
+  readonly handle: PushListenerHandle;
+  done: boolean;
+  inFlight?: Promise<void>;
+};
+
+const DRAIN_TIMEOUT_MS = 250;
+
 export function createProductMobilePushPluginModule(
   adapters: ProductMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
+  const pendingUnlisteners = new Set<PendingUnlistenEntry>();
+
+  async function runEntryUnlisten(
+    entry: PendingUnlistenEntry,
+    maxAttempts: number,
+  ): Promise<void> {
+    if (entry.done) {
+      pendingUnlisteners.delete(entry);
+      return;
+    }
+    if (entry.inFlight) {
+      await entry.inFlight;
+      if (entry.done) {
+        pendingUnlisteners.delete(entry);
+        return;
+      }
+    }
+    const task = (async () => {
+      let lastError: unknown;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (entry.done) {
+          pendingUnlisteners.delete(entry);
+          return;
+        }
+        try {
+          await entry.handle.unregister();
+          entry.done = true;
+          pendingUnlisteners.delete(entry);
+          return;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      pendingUnlisteners.add(entry);
+      throw lastError;
+    })();
+    entry.inFlight = task;
+    try {
+      await task;
+    } finally {
+      if (entry.inFlight === task) entry.inFlight = undefined;
+    }
+  }
+
+  async function drainPendingUnlisteners(
+    skip?: PendingUnlistenEntry,
+  ): Promise<void> {
+    const tasks: Array<Promise<void>> = [];
+    for (const entry of Array.from(pendingUnlisteners)) {
+      if (entry === skip) continue;
+      if (entry.done) {
+        pendingUnlisteners.delete(entry);
+        continue;
+      }
+      if (entry.inFlight) continue;
+      tasks.push(
+        runEntryUnlisten(entry, 1).catch(() => {
+          // Retain failed unlisten handle for a later retry rather than discarding it.
+        }),
+      );
+    }
+    if (tasks.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(tasks),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, DRAIN_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   return {
     async requestPermission() {
       const result = await adapters.invoke<unknown>(
@@ -39,11 +123,18 @@ export function createProductMobilePushPluginModule(
       return readToken(result);
     },
     async unregister() {
+      // Start native unregistration independently so a stalled JS unlisten
+      // handle can never block revoking the native push registration.
+      const drain = drainPendingUnlisteners();
       await adapters.invoke(`${COMMAND_PREFIX}unregister`);
+      await drain;
     },
     async onNotificationReceived(handler) {
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
+        pendingUnlisteners,
+        runEntryUnlisten,
+        drainPendingUnlisteners,
         "notification-received",
         handler,
       );
@@ -51,12 +142,22 @@ export function createProductMobilePushPluginModule(
     async onNotificationTapped(handler) {
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
+        pendingUnlisteners,
+        runEntryUnlisten,
+        drainPendingUnlisteners,
         "notification-tapped",
         handler,
       );
     },
     async onTokenRefresh(handler) {
-      return await addActivatedListener(adapters, "token-refresh", handler);
+      return await addActivatedListener(
+        adapters,
+        pendingUnlisteners,
+        runEntryUnlisten,
+        drainPendingUnlisteners,
+        "token-refresh",
+        handler,
+      );
     },
   };
 }
@@ -67,33 +168,61 @@ async function addActivatedListener<
   Payload extends TauriMobilePushNotification | TauriMobilePushTokenRefresh,
 >(
   adapters: ProductMobilePushTauriAdapters,
+  pendingUnlisteners: Set<PendingUnlistenEntry>,
+  runEntryUnlisten: (
+    entry: PendingUnlistenEntry,
+    maxAttempts: number,
+  ) => Promise<void>,
+  drainPendingUnlisteners: (skip?: PendingUnlistenEntry) => Promise<void>,
   event: PushEventName,
   handler: (payload: Payload) => void,
 ): Promise<{ readonly unregister: () => Promise<void> }> {
+  await drainPendingUnlisteners();
+  let active = true;
   const listener = await adapters.addPluginListener<Payload>(
     PLUGIN_NAME,
     event,
-    handler,
+    (payload) => {
+      if (active) handler(payload);
+    },
   );
+  const entry: PendingUnlistenEntry = { handle: listener, done: false };
   try {
     await setEventActive(adapters, event, true);
   } catch (error) {
+    active = false;
     try {
-      await unregisterListenerWithRetry(listener);
+      await runEntryUnlisten(entry, 2);
     } catch {
-      // Preserve the activation failure while still attempting native cleanup.
+      // Retained in pendingUnlisteners by runEntryUnlisten.
+      pendingUnlisteners.add(entry);
     }
     await deactivateEventWithRetry(adapters, event).catch(() => undefined);
     throw error;
   }
 
-  let registered = true;
+  let eventDeactivated = false;
   return {
     async unregister() {
-      if (!registered) return;
-      await unregisterListenerWithRetry(listener);
-      registered = false;
-      await deactivateEventWithRetry(adapters, event);
+      active = false;
+      await drainPendingUnlisteners(entry);
+      let firstError: unknown;
+      if (!entry.done) {
+        try {
+          await runEntryUnlisten(entry, 2);
+        } catch (error) {
+          firstError = error;
+        }
+      }
+      if (!eventDeactivated) {
+        try {
+          await deactivateEventWithRetry(adapters, event);
+          eventDeactivated = true;
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+      if (firstError !== undefined) throw firstError;
     },
   };
 }
@@ -106,21 +235,6 @@ async function deactivateEventWithRetry(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await setEventActive(adapters, event, false);
-      return;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError;
-}
-
-async function unregisterListenerWithRetry(listener: {
-  readonly unregister: () => Promise<void>;
-}): Promise<void> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      await listener.unregister();
       return;
     } catch (error) {
       lastError = error;

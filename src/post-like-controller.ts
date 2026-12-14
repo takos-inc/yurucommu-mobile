@@ -32,6 +32,9 @@ export function createPostLikeController(options: {
   isActive?: () => boolean;
   onChange?: (state: MobileLikeState) => void;
   onChanged?: () => Promise<void>;
+  initialReadFence?: number;
+  initialNeedsReload?: boolean;
+  initialError?: string;
 }) {
   let session = snapshotFeedSession(options.session),
     key = scopeKey(session);
@@ -40,8 +43,20 @@ export function createPostLikeController(options: {
     visible = options.isActive?.() !== false,
     generation = 0;
   let pending: AbortController | undefined;
-  let readFence = -Infinity;
-  let state = fromPost(source);
+  let readFence = options.initialReadFence ?? -Infinity;
+  let latestReadAt = Math.max(
+    readFence,
+    mobilePostLikeReadStartedAt(source, session) ?? -Infinity,
+  );
+  let state = options.initialNeedsReload
+    ? {
+        ...fromPost(source),
+        needsReload: true,
+        error:
+          options.initialError ||
+          "いいねの結果を確認できませんでした。状態を確認してから操作してください。",
+      }
+    : fromPost(source);
   function fromPost(post: MobileLikePost) {
     const countValid =
       Number.isSafeInteger(post.like_count) && post.like_count >= 0;
@@ -100,6 +115,7 @@ export function createPostLikeController(options: {
     if (nextKey === key) return;
     key = nextKey;
     readFence = -Infinity;
+    latestReadAt = -Infinity;
     generation++;
     pending?.abort();
     pending = undefined;
@@ -110,13 +126,26 @@ export function createPostLikeController(options: {
   function updatePost(value: MobileLikePost) {
     if (disposed || value === source) return;
     const different = value.ap_id !== state.apId;
-    source = value;
+    const startedAt = mobilePostLikeReadStartedAt(value, session);
     if (different) {
+      source = value;
+      readFence = -Infinity;
+      latestReadAt = startedAt ?? -Infinity;
       generation++;
       pending?.abort();
       pending = undefined;
       state = fromPost(value);
-    } else if (!state.busy && !state.needsReload) state = fromPost(value);
+      publish();
+      return;
+    }
+    if (startedAt !== null) {
+      if (startedAt <= readFence || startedAt < latestReadAt) return;
+      latestReadAt = startedAt;
+    } else if (readFence > -Infinity || latestReadAt > -Infinity) {
+      return;
+    }
+    source = value;
+    if (!state.busy && !state.needsReload) state = fromPost(value);
     publish();
   }
   async function change(readOnly: boolean) {
@@ -127,7 +156,8 @@ export function createPostLikeController(options: {
       (!readOnly && !getState().canToggle)
     )
       return;
-    readFence = performance.now();
+    readFence = Math.max(readFence, performance.now());
+    latestReadAt = Math.max(latestReadAt, readFence);
     const owner = ++generation,
       id = state.apId,
       target = !state.liked;
@@ -141,7 +171,8 @@ export function createPostLikeController(options: {
         ? await loadMobilePostLike(selected, id, abort.signal)
         : await setMobilePostLike(selected, id, target, abort.signal);
       if (!current(owner)) return;
-      readFence = performance.now();
+      readFence = Math.max(readFence, performance.now());
+      latestReadAt = Math.max(latestReadAt, readFence);
       state = {
         ...state,
         count: receipt.like_count,
@@ -170,7 +201,8 @@ export function createPostLikeController(options: {
       }
     } catch (cause) {
       if (!current(owner)) return;
-      readFence = performance.now();
+      readFence = Math.max(readFence, performance.now());
+      latestReadAt = Math.max(latestReadAt, readFence);
       state = {
         ...state,
         busy: false,
@@ -193,6 +225,7 @@ export function createPostLikeController(options: {
   return {
     getState,
     getReadFence: () => readFence,
+    getLatestReadAt: () => latestReadAt,
     setActive,
     updateSession,
     updatePost,
@@ -202,6 +235,8 @@ export function createPostLikeController(options: {
     dispose,
   };
 }
+
+const MAX_RETAINED_OWNERLESS_ENTRIES = 128;
 
 /** One account/view owns one operation and recovery state per AP ID. */
 export function createPostLikeStore(options: {
@@ -217,12 +252,59 @@ export function createPostLikeStore(options: {
     owners: Set<Owner>;
   };
   const entries = new Map<string, Entry>();
-  function makeController(post: MobileLikePost, owners: Set<Owner>) {
+  const unresolvedMarkers = new Map<
+    string,
+    { readFence: number; error: string }
+  >();
+  function touchEntry(postId: string, entry: Entry) {
+    entries.delete(postId);
+    entries.set(postId, entry);
+  }
+  function pruneRetainedEntries() {
+    let retainedCount = 0;
+    for (const entry of entries.values()) {
+      if (entry.owners.size === 0) retainedCount += 1;
+    }
+    if (retainedCount <= MAX_RETAINED_OWNERLESS_ENTRIES) return;
+    // First evict settled ownerless controllers; if still over cap, evict
+    // ownerless needsReload controllers into lightweight unresolved markers so
+    // the store stays bounded while preserving canonical-reload enforcement.
+    for (const evictUnresolved of [false, true]) {
+      for (const [id, entry] of entries) {
+        if (retainedCount <= MAX_RETAINED_OWNERLESS_ENTRIES) break;
+        if (entry.owners.size > 0) continue;
+        const currentState = entry.controller.getState();
+        if (currentState.busy) continue;
+        if (!evictUnresolved && currentState.needsReload) continue;
+        if (currentState.needsReload) {
+          unresolvedMarkers.set(id, {
+            readFence: entry.controller.getReadFence(),
+            error: currentState.error,
+          });
+        }
+        entry.controller.dispose();
+        entries.delete(id);
+        retainedCount -= 1;
+      }
+    }
+  }
+  function makeController(
+    post: MobileLikePost,
+    owners: Set<Owner>,
+    unresolved?: { readFence: number; error: string },
+  ) {
     const ownerKey = key;
     return createPostLikeController({
       session,
       post,
       isActive: () => !disposed && options.isActive?.() !== false,
+      ...(unresolved
+        ? {
+            initialNeedsReload: true,
+            initialReadFence: unresolved.readFence,
+            initialError: unresolved.error,
+          }
+        : {}),
       onChange: (state) => {
         for (const owner of owners) {
           if (disposed || key !== ownerKey) return;
@@ -240,17 +322,22 @@ export function createPostLikeStore(options: {
     let entry = entries.get(postId);
     if (!entry) {
       const owners = new Set<Owner>(),
-        valid = mobilePostLikeReadStartedAt(post, session) !== null;
+        valid = mobilePostLikeReadStartedAt(post, session) !== null,
+        unresolved = unresolvedMarkers.get(postId);
+      if (unresolved) unresolvedMarkers.delete(postId);
       entry = {
         controller: makeController(
           valid
             ? post
             : { ap_id: postId, like_count: post.like_count, likeState: null },
           owners,
+          unresolved,
         ),
         owners,
       };
       entries.set(postId, entry);
+    } else {
+      touchEntry(postId, entry);
     }
     const value = entry,
       owner: Owner = { active: false, notify };
@@ -266,6 +353,7 @@ export function createPostLikeStore(options: {
       if (
         startedAt !== null &&
         startedAt > value.controller.getReadFence() &&
+        startedAt >= value.controller.getLatestReadAt() &&
         !value.controller.getState().needsReload
       )
         value.controller.updatePost(next);
@@ -297,6 +385,20 @@ export function createPostLikeStore(options: {
         released = true;
         value.owners.delete(owner);
         updateVisibility();
+        if (value.owners.size === 0 && entries.get(postId) === value) {
+          const currentState = value.controller.getState();
+          const retain =
+            currentState.busy ||
+            currentState.needsReload ||
+            value.controller.getReadFence() > -Infinity;
+          if (!retain) {
+            value.controller.dispose();
+            entries.delete(postId);
+          } else {
+            touchEntry(postId, value);
+            pruneRetainedEntries();
+          }
+        }
       },
     };
   }
@@ -306,10 +408,16 @@ export function createPostLikeStore(options: {
     const nextKey = scopeKey(next);
     if (nextKey === key) return;
     key = nextKey;
+    unresolvedMarkers.clear();
     // Drop old controllers and their source references, not just viewer flags.
-    // Existing mounted owners rebind to a blank controller for the new scope.
-    for (const [id, entry] of entries) {
+    // Evict ownerless entries instead of leaking zombie controllers; existing
+    // mounted owners rebind to a blank controller for the new scope.
+    for (const [id, entry] of Array.from(entries)) {
       entry.controller.dispose();
+      if (entry.owners.size === 0) {
+        entries.delete(id);
+        continue;
+      }
       entry.controller = makeController(
         { ap_id: id, like_count: 0, likeState: null },
         entry.owners,
@@ -324,9 +432,10 @@ export function createPostLikeStore(options: {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    unresolvedMarkers.clear();
     for (const entry of entries.values()) entry.controller.dispose();
     entries.clear();
   }
-  return { acquire, updateSession, dispose };
+  return { acquire, updateSession, dispose, size: () => entries.size };
 }
 export type PostLikeStore = ReturnType<typeof createPostLikeStore>;

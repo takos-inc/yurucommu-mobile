@@ -1,12 +1,9 @@
 import {
-  apiFetch,
-  clearYurucommuApiTransport,
   maxImageFileSize,
   maxVideoFileSize,
-  setYurucommuApiTransport,
 } from "@takosjp/yurucommu-api";
 import type { MobileSession } from "@takosjp/mobile-kit";
-import { createYurucommuMobileTransport } from "./api.ts";
+import { mobileApiRequest } from "./api.ts";
 import { feedSessionIdentity, snapshotFeedSession } from "./feed-session.ts";
 
 export interface MobileMediaSource {
@@ -160,23 +157,13 @@ async function readMobileMediaBlob(
     url.password
   )
     throw new Error("添付の接続先を確認できませんでした。");
-  const transport = createYurucommuMobileTransport(session);
-  let request: Promise<Response>;
-  setYurucommuApiTransport(transport);
-  try {
-    request = apiFetch(url.pathname, {
-      // The outer deadline covers headers AND body. SDK3.4's default wrapper
-      // detaches the caller signal at headers; its supported direct-signal
-      // option keeps account cancellation/deadline attached to this stream.
-      timeoutMs: 0,
-      redirect: "error",
-      cache: "no-store",
-      signal,
-    });
-  } finally {
-    clearYurucommuApiTransport();
-  }
-  const response = await request;
+  // The outer deadline covers headers AND body. SDK3.4's default wrapper
+  // detaches the caller signal at headers; its supported direct-signal
+  // option keeps account cancellation/deadline attached to this stream.
+  const response = await mobileApiRequest(session, url.pathname, {
+    timeoutMs: 0,
+    signal,
+  });
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
     throw new Error(`添付を読み込めませんでした（${response.status}）。`);
@@ -267,19 +254,26 @@ export function createMobileMediaController(options: {
       publish({ phase: "ready", url: source.url });
       return;
     }
-    pending = new AbortController();
+    const currentPending = new AbortController();
+    pending = currentPending;
     publish({ phase: "loading" });
     try {
       const blob = await loadMobileMediaBlob(
         snapshotFeedSession(session),
         source,
-        pending.signal,
+        currentPending.signal,
       );
-      if (!active(expected)) return;
+      if (!active(expected)) {
+        if (!disposed && epoch === expected && options.isActive?.() === false) {
+          state = { phase: "idle" };
+          options.onChange?.(state);
+        }
+        return;
+      }
       objectUrl = URL.createObjectURL(blob);
       publish({ phase: "ready", url: objectUrl });
     } catch (cause) {
-      if (active(expected))
+      if (active(expected)) {
         publish({
           phase: "error",
           error:
@@ -287,9 +281,25 @@ export function createMobileMediaController(options: {
               ? cause.message
               : "添付を読み込めませんでした。",
         });
+      } else if (
+        !disposed &&
+        epoch === expected &&
+        options.isActive?.() === false
+      ) {
+        state = { phase: "idle" };
+        options.onChange?.(state);
+      }
     } finally {
-      if (active(expected)) pending = undefined;
+      if (pending === currentPending) pending = undefined;
     }
+  }
+  function pause() {
+    if (disposed || state.phase !== "loading") return;
+    epoch += 1;
+    pending?.abort();
+    pending = undefined;
+    state = { phase: "idle" };
+    options.onChange?.(state);
   }
   function update(nextSession: MobileSession, nextSource: MobileMediaSource) {
     const nextKey = feedSessionIdentity(nextSession),
@@ -318,5 +328,5 @@ export function createMobileMediaController(options: {
     release();
     state = { phase: "idle" };
   }
-  return { getState: () => state, load, update, failed, dispose };
+  return { getState: () => state, load, pause, update, failed, dispose };
 }

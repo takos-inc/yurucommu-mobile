@@ -1,6 +1,5 @@
 import type { MobileSession } from "@takosjp/mobile-kit";
-import { apiFetch } from "@takosjp/yurucommu-api";
-import { readMobileResponseJson, withMobileApiTransport, recordMobilePostLikeRead, mobilePostLikeReadStartedAt } from "./api.ts";
+import { readMobileResponseJson, mobileApiRequest, recordMobilePostLikeRead, mobilePostLikeReadStartedAt } from "./api.ts";
 import { snapshotFeedSession } from "./feed-session.ts";
 import { validMobileActorApId } from "./profile-api.ts";
 export interface MobileEditablePost {
@@ -63,10 +62,10 @@ async function scope<T>(session: MobileSession, signal: AbortSignal | undefined,
     const deadline = setTimeout(() => owned.abort(Error("投稿の保存状態を時間内に確認できませんでした。")), 15000);
     const request: Request = (path, method = "GET", body) => {
         owned.signal.throwIfAborted();
-        return withMobileApiTransport(selected, () => apiFetch(path, {
+        return mobileApiRequest(selected, path, {
             method, body, ...(body ? { headers: { "content-type": "application/json" } } : {}),
-            signal: owned.signal, timeoutMs: 0, credentials: "omit", redirect: "error", cache: "no-store",
-        }));
+            signal: owned.signal, timeoutMs: 0,
+        });
     };
     try {
         const result = await run(request);

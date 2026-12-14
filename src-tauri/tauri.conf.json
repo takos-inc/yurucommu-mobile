@@ -20,7 +20,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: https: http://ipc.localhost http://localhost:* http://127.0.0.1:*; img-src 'self' asset: http://asset.localhost data: https: blob:; media-src 'self' https: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: https: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data: https: blob:; media-src 'self' https: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     }
   },
   "bundle": {
@@ -33,7 +33,8 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "android": { "minSdkVersion": 28 }
+    "android": { "minSdkVersion": 28 },
+    "iOS": { "minimumSystemVersion": "15.4" }
   },
   "plugins": {
     "deep-link": {

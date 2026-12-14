@@ -22,6 +22,7 @@ export function ProfileScreen(props: {
   isActive?: () => boolean;
   onClose: () => void;
   onOpenProfile: (identifier: string, trigger: HTMLButtonElement) => void;
+  onRetryReplyRecovery?: () => void;
   registerBackAction?: RegisterBackAction;
 }) {
   const state = () => {
@@ -205,6 +206,7 @@ export function ProfileScreen(props: {
                 likes={props.likes}
                 isActive={() => state().visible && props.isActive?.() !== false}
                 onOpenProfile={props.onOpenProfile}
+                onRetryReplyRecovery={props.onRetryReplyRecovery}
                 homeFocus={() => heading}
                 registerBackAction={postBack.register}
               />

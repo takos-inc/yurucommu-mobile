@@ -16,6 +16,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.google.firebase.FirebaseApp
 import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
 import java.util.concurrent.atomic.AtomicBoolean
@@ -83,7 +84,19 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun getToken(invoke: Invoke) {
+        if (FirebaseApp.getApps(activity).isEmpty()) {
+            invoke.reject("FCM is not configured for this build.")
+            return
+        }
         val generation = MobilePushRuntime.beginRegistration()
+        val registrationTask =
+            try {
+                FirebaseMessaging.getInstance().register()
+            } catch (_: IllegalStateException) {
+                MobilePushRuntime.disableRegistration()
+                invoke.reject("FCM is not configured for this build.")
+                return
+            }
         val completed = AtomicBoolean(false)
         val handler = Handler(Looper.getMainLooper())
         val timeout = Runnable {
@@ -92,7 +105,7 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
             }
         }
         handler.postDelayed(timeout, REGISTRATION_REQUEST_TIMEOUT_MILLIS)
-        FirebaseMessaging.getInstance().register().addOnCompleteListener { registration ->
+        registrationTask.addOnCompleteListener { registration ->
             if (!MobilePushRuntime.isRegistrationCurrent(generation)) {
                 settleCancelledRegistration(invoke, completed, handler, timeout)
                 ensureUnregisteredWhenInactive()
@@ -102,7 +115,21 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                 settleUnavailableRegistration(invoke, completed, handler, timeout)
                 return@addOnCompleteListener
             }
-            FirebaseInstallations.getInstance().id.addOnCompleteListener { installation ->
+            val installationTask =
+                try {
+                    if (FirebaseApp.getApps(activity).isEmpty()) {
+                        null
+                    } else {
+                        FirebaseInstallations.getInstance().id
+                    }
+                } catch (_: IllegalStateException) {
+                    null
+                }
+            if (installationTask == null) {
+                settleUnavailableRegistration(invoke, completed, handler, timeout)
+                return@addOnCompleteListener
+            }
+            installationTask.addOnCompleteListener { installation ->
                 if (!MobilePushRuntime.isRegistrationCurrent(generation)) {
                     settleCancelledRegistration(invoke, completed, handler, timeout)
                     ensureUnregisteredWhenInactive()
@@ -135,6 +162,17 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun unregister(invoke: Invoke) {
         val generation = MobilePushRuntime.disableRegistration()
+        if (FirebaseApp.getApps(activity).isEmpty()) {
+            invoke.resolve()
+            return
+        }
+        val unregisterTask =
+            try {
+                FirebaseMessaging.getInstance().unregister()
+            } catch (_: IllegalStateException) {
+                invoke.resolve()
+                return
+            }
         val completed = AtomicBoolean(false)
         val handler = Handler(Looper.getMainLooper())
         val timeout = Runnable {
@@ -143,14 +181,20 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
             }
         }
         handler.postDelayed(timeout, REGISTRATION_REQUEST_TIMEOUT_MILLIS)
-        FirebaseMessaging.getInstance().unregister().addOnCompleteListener { task ->
+        unregisterTask.addOnCompleteListener { task ->
             if (completed.compareAndSet(false, true)) {
                 handler.removeCallbacks(timeout)
                 if (task.isSuccessful) invoke.resolve()
                 else invoke.reject("FCM unregistration failed.")
             }
             if (MobilePushRuntime.shouldRestoreAfterUnregister(generation)) {
-                FirebaseMessaging.getInstance().register()
+                if (FirebaseApp.getApps(activity).isNotEmpty()) {
+                    try {
+                        FirebaseMessaging.getInstance().register()
+                    } catch (_: IllegalStateException) {
+                        // Ignore when FirebaseApp is unavailable.
+                    }
+                }
             }
         }
     }
@@ -165,7 +209,7 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun deactivateEvent(invoke: Invoke) {
         val event = validatedEvent(invoke) ?: return
-        MobilePushRuntime.deactivate(event)
+        MobilePushRuntime.deactivate(event, this)
         invoke.resolve()
     }
 
@@ -201,7 +245,12 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun ensureUnregisteredWhenInactive() {
         if (!MobilePushRuntime.acceptsRegistrationEvents()) {
-            FirebaseMessaging.getInstance().unregister()
+            if (FirebaseApp.getApps(activity).isEmpty()) return
+            try {
+                FirebaseMessaging.getInstance().unregister()
+            } catch (_: IllegalStateException) {
+                // Ignore when FirebaseApp is unavailable.
+            }
         }
     }
 
