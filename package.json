@@ -60,7 +60,7 @@
     "solid-js": "^1.9.13"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.13.1",
+    "@tauri-apps/cli": "2.11.4",
     "@types/bun": "^1.2.0",
     "@types/node": "^24.0.0",
     "typescript": "^5.7.0",

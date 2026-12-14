@@ -286,8 +286,12 @@ jobs:
         working-directory: yurucommu-mobile
 
       - name: Build iOS simulator without signing
-        run: bun run tauri:ios:build -- --debug --target aarch64-sim --no-sign --ci
+        shell: bash
         working-directory: yurucommu-mobile
+        run: |
+          set -euo pipefail
+          unset FORCE_COLOR
+          bun run tauri:ios:build -- --debug --target aarch64-sim --no-sign --ci
 
       - name: Inspect built iOS simulator app bundle
         shell: bash
