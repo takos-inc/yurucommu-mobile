@@ -65,6 +65,9 @@ function MediaItem(props: {
     isActive: props.isActive,
   });
   createRenderEffect(() => controller.update(props.session, props.source));
+  createRenderEffect(() => {
+    if (props.isActive?.() === false) controller.pause();
+  });
   onCleanup(() => controller.dispose());
   const label = () => (props.source.kind === "video" ? "動画" : "画像");
   return (

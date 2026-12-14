@@ -1,9 +1,8 @@
 import type { MobileSession } from "@takosjp/mobile-kit";
-import { apiFetch } from "@takosjp/yurucommu-api";
 import { snapshotFeedSession } from "./feed-session.ts";
 import {
   withMobileReadScope,
-  withMobileApiTransport,
+  mobileApiRequest,
   readMobileResponseJson,
 } from "./api.ts";
 import {
@@ -125,18 +124,13 @@ export async function setMobileProfileFollow(
   );
   const request = (path: string, method = "GET", body?: string) => {
     if (owned.signal.aborted) return Promise.reject(owned.signal.reason);
-    return withMobileApiTransport(selected, () =>
-      apiFetch(path, {
-        method,
-        body,
-        ...(body ? { headers: { "content-type": "application/json" } } : {}),
-        signal: owned.signal,
-        timeoutMs: 0,
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-      }),
-    );
+    return mobileApiRequest(selected, path, {
+      method,
+      body,
+      ...(body ? { headers: { "content-type": "application/json" } } : {}),
+      signal: owned.signal,
+      timeoutMs: 0,
+    });
   };
   try {
     const me = await viewer(request);

@@ -18,6 +18,14 @@ import {
   type FeedState,
 } from "./feed-controller.ts";
 
+import {
+  buildMentionDraft,
+  clampMobilePostDraft,
+  MAX_MOBILE_POST_LENGTH,
+} from "./post-composer-draft.ts";
+
+export { buildMentionDraft, clampMobilePostDraft, MAX_MOBILE_POST_LENGTH };
+
 // The feed and reply share one product-owned composer and upload lifecycle.
 export function PostComposer(props: {
   controller: ReturnType<typeof createFeedController>;
@@ -85,13 +93,17 @@ export function PostComposer(props: {
           label={props.reply ? "この投稿に返信" : "いまどうしてる？"}
         >
           <textarea
-            maxlength={500}
+            maxlength={MAX_MOBILE_POST_LENGTH}
             disabled={!!props.state.recovery && !props.state.recovery.ready}
             value={content()}
             placeholder={props.reply ? "返信を書く" : "近況をシェア"}
-            onInput={(event) =>
-              props.controller.setDraft(event.currentTarget.value)
-            }
+            onInput={(event) => {
+              const clamped = clampMobilePostDraft(event.currentTarget.value);
+              if (event.currentTarget.value !== clamped) {
+                event.currentTarget.value = clamped;
+              }
+              props.controller.setDraft(clamped);
+            }}
           />
         </MobileComposeField>
         <MobileComposeField label="画像・動画を添付">
@@ -246,17 +258,27 @@ export function PostComposer(props: {
                   で指定してください。元の投稿者には自動で送られません。
                 </p>
                 <Show when={props.authorMention}>
-                  <button
-                    type="button"
-                    class="text-button"
-                    onClick={() =>
-                      props.controller.setDraft(
-                        `${props.authorMention} ${content()}`,
-                      )
-                    }
-                  >
-                    投稿者を宛先に追加
-                  </button>
+                  {(mention) => {
+                    const nextDraft = () =>
+                      buildMentionDraft(mention(), content());
+                    return (
+                      <button
+                        type="button"
+                        class="text-button"
+                        disabled={
+                          (!!props.state.recovery &&
+                            !props.state.recovery.ready) ||
+                          nextDraft() === null
+                        }
+                        onClick={() => {
+                          const next = nextDraft();
+                          if (next !== null) props.controller.setDraft(next);
+                        }}
+                      >
+                        投稿者を宛先に追加
+                      </button>
+                    );
+                  }}
                 </Show>
               </Show>
             </div>

@@ -78,6 +78,47 @@ export async function loadHome(
 
 export type MobileReadRequest = (path: string) => Promise<Response>;
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export type MobileApiFetchInit = NonNullable<Parameters<typeof apiFetch>[1]> & {
+  maxRedirections?: number;
+};
+
+/** Perform a selected-host authenticated request with redirects strictly blocked. */
+export function mobileApiRequest(
+  session: MobileSession,
+  path: string,
+  init: MobileApiFetchInit,
+): Promise<Response> {
+  const promise = withYurucommuMobileTransport(session, () =>
+    apiFetch(path, {
+      ...init,
+      credentials: "omit",
+      redirect: "error",
+      maxRedirections: 0,
+      cache: "no-store",
+    } as Parameters<typeof apiFetch>[1]),
+  );
+  return promise.then((response) => {
+    if (REDIRECT_STATUSES.has(response.status)) {
+      void response.body?.cancel().catch(() => {});
+      throw new TypeError("Unexpected redirect response.");
+    }
+    return response;
+  });
+}
+
+export class MobileCreatePostError extends Error {
+  constructor(
+    message: string,
+    readonly outcome: "not_applied" | "unknown",
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "MobileCreatePostError";
+  }
+}
+
 /** Product-owned read lifetime; decoding stays inside its header+body budget. */
 export async function withMobileReadScope<T>(
   session: MobileSession,
@@ -102,15 +143,10 @@ export async function withMobileReadScope<T>(
     if (owned.signal.aborted) return Promise.reject(owned.signal.reason);
     // The SDK's default timer detaches the caller signal at headers. Its
     // supported direct-signal option keeps this owner attached through JSON.
-    return withYurucommuMobileTransport(selected, () =>
-      apiFetch(path, {
-        signal: owned.signal,
-        timeoutMs: 0,
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-      }),
-    );
+    return mobileApiRequest(selected, path, {
+      signal: owned.signal,
+      timeoutMs: 0,
+    });
   };
   try {
     if (owned.signal.aborted) throw owned.signal.reason;
@@ -133,6 +169,7 @@ export async function createPost(
   attachments: readonly MediaAttachment[] = [],
   signal?: AbortSignal,
   replyTo?: MobileReplyTarget,
+  onDispatch?: () => void,
 ): Promise<void> {
   if (
     replyTo &&
@@ -140,7 +177,10 @@ export async function createPost(
       (replyTo.communityApId !== null &&
         !nonEmptyString(replyTo.communityApId)))
   )
-    throw new Error("返信先の投稿を確認できませんでした。");
+    throw new MobileCreatePostError(
+      "返信先の投稿を確認できませんでした。",
+      "not_applied",
+    );
   const selected = snapshotFeedSession(session),
     abort = new AbortController();
   const cancel = () => abort.abort(signal?.reason);
@@ -152,16 +192,12 @@ export async function createPost(
   );
   const request: MobileReadRequest = (path) => {
     if (abort.signal.aborted) return Promise.reject(abort.signal.reason);
-    return withYurucommuMobileTransport(selected, () =>
-      apiFetch(path, {
-        signal: abort.signal,
-        timeoutMs: 0,
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-      }),
-    );
+    return mobileApiRequest(selected, path, {
+      signal: abort.signal,
+      timeoutMs: 0,
+    });
   };
+  let dispatched = false;
   try {
     if (abort.signal.aborted) throw abort.signal.reason;
     if (replyTo && visibility === "direct") {
@@ -247,17 +283,15 @@ export async function createPost(
     };
     // Keep the public SDK request/type contract while retaining cancellation
     // through the ACK body (SDK3.4 createPost has no caller-signal parameter).
-    const response = await withYurucommuMobileTransport(selected, () =>
-      apiFetch("/api/posts", {
-        method: "POST",
-        body: JSON.stringify(body),
-        headers: { "content-type": "application/json" },
-        timeoutMs: 0,
-        signal: abort.signal,
-        redirect: "error",
-        cache: "no-store",
-      }),
-    );
+    dispatched = true;
+    onDispatch?.();
+    const response = await mobileApiRequest(selected, "/api/posts", {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: { "content-type": "application/json" },
+      timeoutMs: 0,
+      signal: abort.signal,
+    });
     if (!response.ok) throw await mutationError(response, "投稿");
     const value = await readMutationAcknowledgement(
       response,
@@ -322,6 +356,13 @@ export async function createPost(
         );
       if (abort.signal.aborted) throw abort.signal.reason;
     }
+  } catch (cause) {
+    if (cause instanceof MobileCreatePostError) throw cause;
+    throw new MobileCreatePostError(
+      cause instanceof Error ? cause.message : "投稿の結果を確認できませんでした。",
+      dispatched ? "unknown" : "not_applied",
+      cause,
+    );
   } finally {
     clearTimeout(deadline);
     signal?.removeEventListener("abort", cancel);
@@ -401,15 +442,15 @@ export async function uploadPostMedia(
     form.append("file", multipartFile);
     // SDK uploadMedia has no caller signal. Reuse its public apiFetch and
     // validateFile primitives so cancellation covers both upload and ACK body.
-    const response = await withYurucommuMobileTransport(selectedSession, () =>
-      apiFetch("/api/media/upload", {
+    const response = await mobileApiRequest(
+      selectedSession,
+      "/api/media/upload",
+      {
         method: "POST",
         body: form,
         timeoutMs: 0,
         signal: abort.signal,
-        redirect: "error",
-        cache: "no-store",
-      }),
+      },
     );
     if (!response.ok) {
       throw await mutationError(response, "アップロード");
@@ -610,16 +651,11 @@ export async function setMobilePostLike(
   );
   const request = (path: string, method = "GET") => {
     if (owned.signal.aborted) return Promise.reject(owned.signal.reason);
-    return withYurucommuMobileTransport(selected, () =>
-      apiFetch(path, {
-        method,
-        signal: owned.signal,
-        timeoutMs: 0,
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-      }),
-    );
+    return mobileApiRequest(selected, path, {
+      method,
+      signal: owned.signal,
+      timeoutMs: 0,
+    });
   };
   try {
     const path = `/api/posts/${encodeURIComponent(apId)}`;
@@ -670,15 +706,14 @@ export async function setMobilePostBookmark(
     if (owned.signal.aborted) throw owned.signal.reason;
     // Keep the public SDK's encoded selected-host route; its void helpers do
     // not expose a caller signal or validate the mutation acknowledgment.
-    const response = await withYurucommuMobileTransport(selected, () =>
-      apiFetch(`/api/posts/${encodeURIComponent(apId)}/bookmark`, {
+    const response = await mobileApiRequest(
+      selected,
+      `/api/posts/${encodeURIComponent(apId)}/bookmark`,
+      {
         method: bookmarked ? "POST" : "DELETE",
         signal: owned.signal,
         timeoutMs: 0,
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-      }),
+      },
     );
     if (!response.ok) throw await mutationError(response, "保存の変更");
     const value = await readMutationAcknowledgement(
@@ -721,6 +756,30 @@ export async function loadYurucommuMobileBookmarksPage(
   });
 }
 
+function resolveApiBasePrefix(
+  host: URL,
+  apiBaseUrl: string | undefined,
+): string {
+  if (typeof apiBaseUrl !== "string" || !apiBaseUrl.trim()) return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(apiBaseUrl.trim());
+  } catch {
+    return "";
+  }
+  if (
+    parsed.origin !== host.origin ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return "";
+  }
+  const trimmed = parsed.pathname.replace(/\/+$/u, "");
+  return trimmed === "/" ? "" : trimmed;
+}
+
 /**
  * Adapt the host-scoped native session to the public Yurucommu client SDK.
  * The SDK transport is process-global, so callers install it only while they
@@ -731,11 +790,55 @@ export function createYurucommuMobileTransport(
   session: MobileSession,
 ): ApiTransport {
   const host = new URL(session.hostUrl);
+  const basePrefix = resolveApiBasePrefix(host, session.apiBaseUrl);
   return {
     credentials: "omit",
     resolveUrl(path) {
-      const endpoint = new URL(path, `${host.origin}/`);
-      if (endpoint.origin !== host.origin) {
+      const direct = new URL(path, `${host.origin}/`);
+      if (direct.origin !== host.origin) {
+        throw new Error(
+          "Yurucommu API endpoint must stay on the connected host.",
+        );
+      }
+      if (
+        !basePrefix ||
+        typeof path !== "string" ||
+        !path.startsWith("/") ||
+        path.startsWith("//")
+      ) {
+        return direct.toString();
+      }
+      let expectedPrefix: string;
+      let combined: string;
+      if (basePrefix === "/api" || basePrefix.endsWith("/api")) {
+        const rootPrefix = basePrefix === "/api" ? "" : basePrefix.slice(0, -4);
+        if (
+          path === "/api" ||
+          path.startsWith("/api/") ||
+          path.startsWith("/api?")
+        ) {
+          expectedPrefix = basePrefix;
+          combined = `${basePrefix}${path.slice(4)}`;
+        } else {
+          expectedPrefix = rootPrefix;
+          combined = `${rootPrefix}${path}`;
+        }
+      } else {
+        expectedPrefix = basePrefix;
+        combined =
+          path === basePrefix ||
+          path.startsWith(`${basePrefix}/`) ||
+          path.startsWith(`${basePrefix}?`)
+            ? path
+            : `${basePrefix}${path}`;
+      }
+      const endpoint = new URL(combined, `${host.origin}/`);
+      if (
+        endpoint.origin !== host.origin ||
+        (expectedPrefix &&
+          endpoint.pathname !== expectedPrefix &&
+          !endpoint.pathname.startsWith(`${expectedPrefix}/`))
+      ) {
         throw new Error(
           "Yurucommu API endpoint must stay on the connected host.",
         );

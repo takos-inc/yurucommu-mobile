@@ -44,6 +44,8 @@ export interface NotificationState {
   readonly repliesHasMore: boolean;
   readonly repliesCursor: string | null;
   readonly replyDraft?: FeedState;
+  readonly replyRecoveryError: string;
+  readonly replyDiscardError: string;
   readonly postEdit?: MobilePostEditState;
 }
 const emptyReplies = () => ({
@@ -73,6 +75,8 @@ const initial = (): NotificationState => ({
   bookmarkBusy: false,
   bookmarkError: "",
   bookmarkNeedsReload: false,
+  replyRecoveryError: "",
+  replyDiscardError: "",
   ...emptyPostDelete(),
   ...emptyReplies(),
 });
@@ -284,12 +288,77 @@ export function createNotificationController(options: {
         refreshHome: async () => {
           if (!live() || postId !== id || state.page !== "post") return;
           const ok = await readReplies(false);
-          if (options.onPostReplied) await options.onPostReplied();
-          if (!ok) throw new Error("返信一覧を更新できませんでした。");
+          let homeFailed = false;
+          if (options.onPostReplied) {
+            try {
+              await options.onPostReplied();
+            } catch {
+              homeFailed = true;
+            }
+          }
+          if (!ok && homeFailed) {
+            throw new Error(
+              "返信は送信済みです。返信一覧とホームの表示を更新できませんでした。",
+            );
+          }
+          if (!ok) {
+            throw new Error(
+              "返信は送信済みです。返信一覧を更新できませんでした。",
+            );
+          }
+          if (homeFailed) {
+            throw new Error(
+              "返信は送信済みです。ホームの表示を更新できませんでした。",
+            );
+          }
         },
       });
     } else {
       replyComposer.updateReplyContext(target);
+    }
+  }
+
+  function initializeReply(post: MobileNotificationPost, id: string) {
+    if (!post.replyContext) {
+      publish({ ...state, replyDraft: undefined, replyRecoveryError: "" });
+      return;
+    }
+    try {
+      ensureReply(post, id);
+      publish({
+        ...state,
+        replyDraft: replyComposer?.getState(),
+        replyRecoveryError: "",
+      });
+      // The composer is active only after the canonical parent is visible.
+      // Starting restore in ensureReply would refuse this first read.
+      void replyComposer?.restoreRecovery();
+    } catch (cause) {
+      publish({
+        ...state,
+        replyDraft: undefined,
+        replyRecoveryError: message(cause),
+      });
+    }
+  }
+
+  function retryReplyRecovery() {
+    if (!live() || state.page !== "post" || !postId || !state.post?.replyContext)
+      return;
+    if (replyComposer) {
+      void replyComposer.restoreRecovery();
+      return;
+    }
+    initializeReply(state.post, postId);
+  }
+
+  function resume() {
+    if (!live() || state.page !== "post" || !state.post?.replyContext) return;
+    if (replyComposer) {
+      const recovery = replyComposer.getState().recovery;
+      if (recovery && !recovery.ready && !recovery.loading && !recovery.error) {
+        void replyComposer.restoreRecovery();
+      }
     }
   }
 
@@ -389,7 +458,8 @@ export function createNotificationController(options: {
       releasePostEditor();
     }
     if (replyComposer && replyId !== id) {
-      const draft = replyComposer.getState();
+      const composer = replyComposer;
+      const draft = composer.getState();
       if (draft.content.length || draft.attachments.length || draft.sending) {
         let discard = false;
         try {
@@ -397,9 +467,29 @@ export function createNotificationController(options: {
         } catch {
           return;
         }
-        if (!current(beforeOwner, beforeRequest) || !discard) return;
+        if (
+          !current(beforeOwner, beforeRequest) ||
+          replyComposer !== composer ||
+          !discard
+        )
+          return;
+        const discarded = await composer.discardDraft();
+        if (!current(beforeOwner, beforeRequest) || replyComposer !== composer)
+          return;
+        if (!discarded) {
+          publish({
+            ...state,
+            replyDiscardError:
+              composer.getState().recovery?.error ||
+              "入力中の返信下書きを破棄できませんでした。元の投稿へ戻って再試行してください。",
+          });
+          return;
+        }
+        if (state.replyDiscardError) {
+          publish({ ...state, replyDiscardError: "" });
+        }
       }
-      replyComposer.dispose();
+      composer.dispose();
       replyComposer = undefined;
       replyId = undefined;
     }
@@ -445,21 +535,24 @@ export function createNotificationController(options: {
       ...emptyPostDelete(),
       ...emptyReplies(),
       replyDraft: undefined,
+      replyRecoveryError: "",
     });
     try {
       const post = edits.project(await loadMobileNotificationPost(session, id, read.signal));
       if (current(owner, generation)) {
-        ensureReply(post, id);
+        // Render the canonical parent first so a reply-recovery binding error
+        // never blocks reading the fetched post or its replies.
         publish({
           ...state,
           ...(restored ?? {}),
           post,
           loading: false,
-          replyDraft: post.replyContext ? replyComposer?.getState() : undefined,
+          replyDraft: undefined,
+          replyRecoveryError: "",
         });
-        // The composer is active only after the canonical parent is visible.
-        // Starting restore in ensureReply would refuse this first read.
-        void replyComposer?.restoreRecovery();
+        if (current(owner, generation)) {
+          initializeReply(post, id);
+        }
         // The view starts its independently retryable conversation read. Its
         // read capability does not depend on having enough metadata to compose.
       }
@@ -498,6 +591,7 @@ export function createNotificationController(options: {
       ...emptyPostDelete(),
       ...emptyReplies(),
       replyDraft: undefined,
+      replyRecoveryError: "",
     });
   }
 
@@ -524,6 +618,7 @@ export function createNotificationController(options: {
       ...emptyPostDelete(),
       ...emptyReplies(),
       replyDraft: undefined,
+      replyRecoveryError: "",
     });
   }
 
@@ -547,6 +642,7 @@ export function createNotificationController(options: {
       actor === state.post?.author.ap_id;
   }
   function hasReplyDraft(): boolean {
+    if (state.replyRecoveryError) return true;
     const draft = replyComposer?.getState();
     return !!draft && (
       !!draft.content.length || !!draft.attachments.length || draft.sending || !!draft.recovery?.intent ||
@@ -799,7 +895,10 @@ export function createNotificationController(options: {
     loadMore,
     openPost,
     openReply,
+    reopenReplyDraft: () => (replyId ? openPost(replyId) : Promise.resolve()),
     getReplyComposer: () => replyComposer,
+    retryReplyRecovery,
+    resume,
     loadMoreReplies: () => readReplies(true),
     reloadReplies: () => readReplies(false),
     retryReplies: () => readReplies(failedRepliesContinuation),

@@ -130,6 +130,10 @@ export function createYurucommuMobileApp(
     finally { setCleaning(false); }
   }
   const loader = createFeedHomeLoader({ loadHome });
+  let nextHomeLoadId = 0;
+  let homeLoadSeq = 0;
+  let lastHomeLoadOk = true;
+  let lastHomeLoadIdentity = "";
   const [backFailure, setBackFailure] = createSignal<AndroidBackFailure>();
   const androidBack = registerAndroidBack
     ? createAndroidBackNavigation({ register: registerAndroidBack, onFailure: setBackFailure })
@@ -277,6 +281,46 @@ export function createYurucommuMobileApp(
         });
         createRenderEffect(() => likes.updateSession(session()));
         onCleanup(() => likes.dispose());
+        const refreshHomeAfterMutation = async () => {
+          const startedIdentity = feedSessionIdentity(session());
+          const startedSeq = homeLoadSeq;
+          await actions().refreshHome();
+          if (
+            !current.active ||
+            feedSessionIdentity(session()) !== startedIdentity
+          )
+            return;
+          if (
+            (homeLoadSeq > startedSeq &&
+              lastHomeLoadIdentity === startedIdentity &&
+              !lastHomeLoadOk) ||
+            actions().home === undefined
+          ) {
+            throw new Error("ホームの表示を更新できませんでした。");
+          }
+        };
+        const retryReplyRecoveryBinding = () => {
+          void (async () => {
+            if (!home()?.actor.ap_id) {
+              try {
+                await actions().refreshHome();
+              } catch {
+                // refreshHome surfaces home-load status; keep retryable.
+              }
+              if (!current.active) return;
+            }
+            if (!binding()) {
+              setBindingRetry((value) => value + 1);
+            } else if (home()?.actor.ap_id) {
+              if (notifications.getState().replyRecoveryError) {
+                notifications.retryReplyRecovery();
+              }
+              if (profiles.getPostController().getState().replyRecoveryError) {
+                profiles.getPostController().retryReplyRecovery();
+              }
+            }
+          })();
+        };
         const [notificationRevision, setNotificationRevision] = createSignal(0);
         const [bookmarkRevision, setBookmarkRevision] = createSignal(0);
         const [profileRevision, setProfileRevision] = createSignal(0);
@@ -290,21 +334,24 @@ export function createYurucommuMobileApp(
           postEditRecovery: id => postEditRecovery(id, "profile"),
           edits,
           onPostEditReceipt: applyPostEdits,
-          onPostEditSaved: () => actions().refreshHome(),
+          onPostEditSaved: refreshHomeAfterMutation,
           confirmDiscardPostEdit: () => confirmMobileAction({ message: "入力中の投稿編集を閉じますか？未保存の変更は失われます。保存結果が不明な場合は、現在の投稿を確認してください。" }),
           session: context.session,
           isActive: () => current.active,
           onChange: () => setProfileRevision((value) => value + 1),
-          onDeclined: () => restoreProfileFocus(),
-          onRelationshipChanged: () => actions().refreshHome(),
-          onProfileChanged: () => actions().refreshHome(),
+          onDeclined: () => {
+            if (!profileState().visible) notifications.resume();
+            restoreProfileFocus();
+          },
+          onRelationshipChanged: refreshHomeAfterMutation,
+          onProfileChanged: refreshHomeAfterMutation,
           confirmDiscardProfile: () =>
             confirmMobileAction({
               message:
                 "入力中のプロフィール変更を破棄して、現在の保存状態を読み直しますか？",
             }),
           onBookmarksChanged: () => setBookmarkRevision((value) => value + 1),
-          onPostReplied: () => actions().refreshHome(),
+          onPostReplied: refreshHomeAfterMutation,
           getActorId: () => home()?.actor.ap_id,
           confirmDeletePost: () => confirmMobileAction({ message: "この投稿を削除しますか？取り消しはできません。" }),
           onPostDeleteConfirmed: (id) => {
@@ -312,11 +359,11 @@ export function createYurucommuMobileApp(
             notifications.invalidatePost(id);
             setBookmarkRevision(value => value + 1);
           },
-          onPostDeleted: () => actions().refreshHome(),
+          onPostDeleted: refreshHomeAfterMutation,
           confirmDiscardReply: () =>
             confirmMobileAction({
               message:
-                "別のプロフィールへ移ると、そのプロフィール内の返信下書き・添付・未確認の送信結果を閉じします。移動しますか？",
+                "別のプロフィールへ移ると、そのプロフィール内の返信下書き・添付・未確認の送信結果を閉じます。移動しますか？",
             }),
         });
         const profileState = () => {
@@ -330,13 +377,13 @@ export function createYurucommuMobileApp(
           postEditRecovery: id => postEditRecovery(id, "post"),
           edits,
           onPostEditReceipt: applyPostEdits,
-          onPostEditSaved: () => actions().refreshHome(),
+          onPostEditSaved: refreshHomeAfterMutation,
           confirmDiscardPostEdit: () => confirmMobileAction({ message: "入力中の投稿編集を閉じますか？未保存の変更は失われます。保存結果が不明な場合は、現在の投稿を確認してください。" }),
           session: context.session,
           isActive: () => current.active,
           onChange: () => setNotificationRevision((value) => value + 1),
           onBookmarksChanged: () => setBookmarkRevision((value) => value + 1),
-          onPostReplied: () => actions().refreshHome(),
+          onPostReplied: refreshHomeAfterMutation,
           getActorId: () => home()?.actor.ap_id,
           confirmDeletePost: () => confirmMobileAction({ message: "この投稿を削除しますか？取り消しはできません。" }),
           onPostDeleteConfirmed: (id) => {
@@ -344,12 +391,21 @@ export function createYurucommuMobileApp(
             profiles.invalidatePosts();
             setBookmarkRevision(value => value + 1);
           },
-          onPostDeleted: () => actions().refreshHome(),
+          onPostDeleted: refreshHomeAfterMutation,
           confirmDiscardReply: () =>
             confirmMobileAction({
               message:
-                "別の投稿へ移ると、入力中の返信と添付を破棄します。移動しますか？",
+                "別の投稿へ移ると、入力中の返信と添付を破棄します（未確認の送信記録は残ります）。移動しますか？",
             }),
+        });
+        createEffect(() => {
+          if (!binding() || !home()?.actor.ap_id) return;
+          if (notifications.getState().replyRecoveryError) {
+            notifications.retryReplyRecovery();
+          }
+          if (profiles.getPostController().getState().replyRecoveryError) {
+            profiles.getPostController().retryReplyRecovery();
+          }
         });
         const notificationState = () => {
           notificationRevision();
@@ -400,6 +456,7 @@ export function createYurucommuMobileApp(
         };
         const closeProfile = () => {
           profiles.close();
+          notifications.resume();
           restoreProfileFocus();
         };
         let homeRoot: HTMLDivElement | undefined;
@@ -564,7 +621,7 @@ export function createYurucommuMobileApp(
             home={home()}
             projectPosts={projectHomePosts}
             session={session()}
-            refreshHome={() => actions().refreshHome()}
+            refreshHome={refreshHomeAfterMutation}
             likes={likes}
             likeActionsActive={() =>
               notificationState().page === "home" &&
@@ -598,11 +655,13 @@ export function createYurucommuMobileApp(
               isActive={() => current.active}
               onClose={closeProfile}
               onOpenProfile={openProfile}
+              onRetryReplyRecovery={retryReplyRecoveryBinding}
               registerBackAction={profileBack.register}
             />
             <div ref={mainRoot} tabIndex={-1} hidden={profileState().visible}>
               <NotificationScreen
                 onOpenProfile={openProfile}
+                onRetryReplyRecovery={retryReplyRecoveryBinding}
                 session={session()}
                 state={notificationState()}
                 controller={notifications}
@@ -692,9 +751,26 @@ export function createYurucommuMobileApp(
     disposeAndroidBack: () => androidBack?.dispose() ?? Promise.resolve(),
     adapter: productAdapter,
     createNativeBridge: sharedBridge,
-    loadHome: (session) => {
+    loadHome: async (session) => {
       setRequestedRoute(current => pendingHostRouteForSession(current, session));
-      return loader.load(session);
+      const callId = ++nextHomeLoadId;
+      const identity = feedSessionIdentity(session);
+      try {
+        const result = await loader.load(session);
+        if (callId === nextHomeLoadId) {
+          homeLoadSeq += 1;
+          lastHomeLoadOk = true;
+          lastHomeLoadIdentity = identity;
+        }
+        return result;
+      } catch (cause) {
+        if (callId === nextHomeLoadId) {
+          homeLoadSeq += 1;
+          lastHomeLoadOk = false;
+          lastHomeLoadIdentity = identity;
+        }
+        throw cause;
+      }
     },
     registerPush,
     unregisterPush,

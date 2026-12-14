@@ -1,12 +1,22 @@
 import type { MobileSession } from "@takosjp/mobile-kit";
-import { apiFetch } from "@takosjp/yurucommu-api";
-import { withMobileApiTransport, readMobileResponseJson } from "./api.ts";
+import { mobileApiRequest, readMobileResponseJson } from "./api.ts";
 import { snapshotFeedSession } from "./feed-session.ts";
 import {
   decodeMobileProfile,
   validMobileActorApId,
   type MobileProfile,
 } from "./profile-api.ts";
+
+export class MobileProfileEditError extends Error {
+  constructor(
+    message: string,
+    readonly outcome: "not_applied" | "unknown",
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "MobileProfileEditError";
+  }
+}
 export interface MobileProfileForm {
   name: string;
   summary: string;
@@ -140,18 +150,13 @@ async function scope<T>(
   );
   const request: Request = (path, method = "GET", body) => {
     if (owned.signal.aborted) return Promise.reject(owned.signal.reason);
-    return withMobileApiTransport(selected, () =>
-      apiFetch(path, {
-        method,
-        body,
-        ...(body ? { headers: { "content-type": "application/json" } } : {}),
-        signal: owned.signal,
-        timeoutMs: 0,
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-      }),
-    );
+    return mobileApiRequest(selected, path, {
+      method,
+      body,
+      ...(body ? { headers: { "content-type": "application/json" } } : {}),
+      signal: owned.signal,
+      timeoutMs: 0,
+    });
   };
   try {
     const value = await work(request);
@@ -223,33 +228,61 @@ export async function saveMobileProfile(
   id: string,
   input: MobileProfilePatch,
   signal?: AbortSignal,
+  onDispatch?: () => void,
 ) {
   if (!validMobileActorApId(id))
-    throw Error("編集する本人の識別子が不正です。");
-  const patch = normalizeProfilePatch(input);
-  if (!Object.keys(patch).length) throw Error("保存する変更がありません。");
-  return scope(session, signal, async (request) => {
-    await verifyViewer(request, id);
-    const ack = await json(
-      await request("/api/actors/me", "PUT", JSON.stringify(patch)),
-      16 * 1024,
+    throw new MobileProfileEditError(
+      "編集する本人の識別子が不正です。",
+      "not_applied",
     );
-    if (!record(ack) || ack.success !== true)
-      throw Error("プロフィールの保存応答を確認できませんでした。");
-    const actor = await canonical(request, id),
-      persisted = profileForm(actor);
-    if (
-      !Object.keys(patch).every((key) =>
-        equal(
-          patch[key as keyof MobileProfileForm],
-          persisted[key as keyof MobileProfileForm],
-        ),
-      )
-    )
-      throw Error(
-        "保存したプロフィールが入力と一致しません。状態を確認してください。",
+  let patch: MobileProfilePatch;
+  try {
+    patch = normalizeProfilePatch(input);
+  } catch (cause) {
+    throw new MobileProfileEditError(
+      cause instanceof Error ? cause.message : "プロフィールの入力が不正です。",
+      "not_applied",
+      cause,
+    );
+  }
+  if (!Object.keys(patch).length)
+    throw new MobileProfileEditError("保存する変更がありません。", "not_applied");
+  let dispatched = false;
+  try {
+    return await scope(session, signal, async (request) => {
+      await verifyViewer(request, id);
+      dispatched = true;
+      onDispatch?.();
+      const ack = await json(
+        await request("/api/actors/me", "PUT", JSON.stringify(patch)),
+        16 * 1024,
       );
-    await verifyViewer(request, id);
-    return actor;
-  });
+      if (!record(ack) || ack.success !== true)
+        throw Error("プロフィールの保存応答を確認できませんでした。");
+      const actor = await canonical(request, id),
+        persisted = profileForm(actor);
+      if (
+        !Object.keys(patch).every((key) =>
+          equal(
+            patch[key as keyof MobileProfileForm],
+            persisted[key as keyof MobileProfileForm],
+          ),
+        )
+      )
+        throw Error(
+          "保存したプロフィールが入力と一致しません。状態を確認してください。",
+        );
+      await verifyViewer(request, id);
+      return actor;
+    });
+  } catch (cause) {
+    if (cause instanceof MobileProfileEditError) throw cause;
+    throw new MobileProfileEditError(
+      cause instanceof Error
+        ? cause.message
+        : "プロフィールを保存できませんでした。",
+      dispatched ? "unknown" : "not_applied",
+      cause,
+    );
+  }
 }

@@ -237,12 +237,37 @@ test("quality and native preflight deliver the same adopted Kit source", async (
     (Bun as unknown as { YAML: { parse(text: string): WorkflowDoc } }).YAML.parse(
       source,
     );
-  const expectedKitRef = "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2";
+  const expectedKitRef = "310285d47cb1fe8cacb4e4be49e26281250fb9e8";
   const expectedCoreRef = "6e496f525e382fbfdb6e0752295caf2aca9d6f77";
   const specs = [
-    { name: "ci.yml", jobId: "quality", checkCore: false },
-    { name: "mobile-native-preflight.yml", jobId: "repository-contract", checkCore: true },
-    { name: "native-preflight.yml", jobId: "preflight", checkCore: true },
+    {
+      name: "ci.yml",
+      jobs: [{ jobId: "quality", checkCore: false, kitRef: "${{ env.MOBILE_KIT_SOURCE_REF }}" }],
+    },
+    {
+      name: "mobile-native-preflight.yml",
+      jobs: [
+        {
+          jobId: "repository-contract",
+          checkCore: true,
+          kitRef: "${{ inputs.mobile_kit_source_ref || env.MOBILE_KIT_SOURCE_REF }}",
+        },
+        {
+          jobId: "android",
+          checkCore: false,
+          kitRef: "${{ inputs.mobile_kit_source_ref || env.MOBILE_KIT_SOURCE_REF }}",
+        },
+        {
+          jobId: "ios",
+          checkCore: false,
+          kitRef: "${{ inputs.mobile_kit_source_ref || env.MOBILE_KIT_SOURCE_REF }}",
+        },
+      ],
+    },
+    {
+      name: "native-preflight.yml",
+      jobs: [{ jobId: "preflight", checkCore: true, kitRef: "${{ env.MOBILE_KIT_SOURCE_REF }}" }],
+    },
   ] as const;
 
   for (const spec of specs) {
@@ -250,28 +275,31 @@ test("quality and native preflight deliver the same adopted Kit source", async (
       new URL("../.github/workflows/" + spec.name, import.meta.url),
     ).text();
     const doc = parseYaml(source);
-    const steps = doc.jobs?.[spec.jobId]?.steps ?? [];
-    const findCheckout = (repository: string) =>
-      steps.find(
-        (step) =>
-          step.uses?.startsWith("actions/checkout@") &&
-          step.with?.repository === repository,
-      );
-
     expect(doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
-    expect(findCheckout("tako0614/mobile-kit")?.with).toMatchObject({
-      ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
-      path: "mobile-kit",
-      "persist-credentials": false,
-    });
 
-    if (spec.checkCore) {
-      expect(doc.env?.YURUCOMMU_CORE_SOURCE_REF).toBe(expectedCoreRef);
-      expect(findCheckout("takos-inc/yurucommu-core")?.with).toMatchObject({
-        ref: "${{ env.YURUCOMMU_CORE_SOURCE_REF }}",
-        path: "yurucommu-core",
+    for (const job of spec.jobs) {
+      const steps = doc.jobs?.[job.jobId]?.steps ?? [];
+      const findCheckout = (repository: string) =>
+        steps.find(
+          (step) =>
+            step.uses?.startsWith("actions/checkout@") &&
+            step.with?.repository === repository,
+        );
+
+      expect(findCheckout("tako0614/mobile-kit")?.with).toMatchObject({
+        ref: job.kitRef,
+        path: "mobile-kit",
         "persist-credentials": false,
       });
+
+      if (job.checkCore) {
+        expect(doc.env?.YURUCOMMU_CORE_SOURCE_REF).toBe(expectedCoreRef);
+        expect(findCheckout("takos-inc/yurucommu-core")?.with).toMatchObject({
+          ref: "${{ env.YURUCOMMU_CORE_SOURCE_REF }}",
+          path: "yurucommu-core",
+          "persist-credentials": false,
+        });
+      }
     }
   }
 });

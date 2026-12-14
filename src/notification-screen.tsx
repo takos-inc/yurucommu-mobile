@@ -37,6 +37,7 @@ export function NotificationScreen(props: {
   homeFocus?: () => HTMLElement | undefined;
   likes: PostLikeStore;
   onOpenProfile: (identifier: string, trigger: HTMLButtonElement) => void;
+  onRetryReplyRecovery?: () => void;
   registerBackAction?: RegisterBackAction;
 }) {
   let heading: HTMLHeadingElement | undefined;
@@ -62,6 +63,9 @@ export function NotificationScreen(props: {
     on(
       () => [props.state.post?.ap_id, props.state.repliesLoaded, props.isActive?.() !== false] as const,
       ([id, loaded, active], previous) => {
+        if (id && active && props.state.page === "post") {
+          props.controller.resume();
+        }
         if (
           id && active && !loaded && props.state.page === "post" &&
           !props.state.repliesLoading &&
@@ -91,6 +95,22 @@ export function NotificationScreen(props: {
   return (
     <section class="native-notifications" aria-label="通知と投稿">
       <Show when={props.state.postDeleteStatus}><p role="status">{props.state.postDeleteStatus}</p></Show>
+      <Show when={props.state.replyDiscardError}>
+        {(discardError) => (
+          <div role="alert">
+            <p>{discardError()}</p>
+            <Show when={props.state.page !== "post"}>
+              <button
+                type="button"
+                class="text-button"
+                onClick={() => void props.controller.reopenReplyDraft()}
+              >
+                元の投稿の下書きを開く
+              </button>
+            </Show>
+          </div>
+        )}
+      </Show>
       <Show
         when={props.state.page !== "home"}
         fallback={
@@ -343,6 +363,23 @@ export function NotificationScreen(props: {
                 when={post().replyContext}
                 fallback={<p>この投稿の返信先・公開範囲を確認できません。</p>}
               >
+                <Show when={props.state.replyRecoveryError}>
+                  {(recoveryError) => (
+                    <div role="alert">
+                      <p>{recoveryError()}</p>
+                      <button
+                        type="button"
+                        class="text-button"
+                        onClick={() => {
+                          props.onRetryReplyRecovery?.();
+                          props.controller.retryReplyRecovery();
+                        }}
+                      >
+                        返信下書きの保存先を再確認
+                      </button>
+                    </div>
+                  )}
+                </Show>
                 <Show when={!props.state.postDeleteBusy && !props.state.postDeleteNeedsReload &&
                   !props.state.postEdit?.visible && !props.state.postEdit?.dirty && !props.state.postEdit?.uncertain ? props.state.replyDraft : undefined}>
                   {(draft) => (
