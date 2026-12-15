@@ -294,10 +294,10 @@ export function createMobileMediaController(options: {
     }
   }
   function pause() {
-    if (disposed || state.phase !== "loading") return;
+    if (disposed) return;
+    if (state.phase !== "loading" && !objectUrl) return;
     epoch += 1;
-    pending?.abort();
-    pending = undefined;
+    release();
     state = { phase: "idle" };
     options.onChange?.(state);
   }

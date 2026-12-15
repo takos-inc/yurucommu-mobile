@@ -237,7 +237,7 @@ test("quality and native preflight deliver the same adopted Kit source", async (
     (Bun as unknown as { YAML: { parse(text: string): WorkflowDoc } }).YAML.parse(
       source,
     );
-  const expectedKitRef = "310285d47cb1fe8cacb4e4be49e26281250fb9e8";
+  const expectedKitRef = "b9d82f8e91c27175f4bbd8d7bc7ca6d2b3625a61";
   const expectedCoreRef = "6e496f525e382fbfdb6e0752295caf2aca9d6f77";
   const specs = [
     {

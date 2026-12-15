@@ -200,7 +200,7 @@ export function createYurucommuMobileApp(
         };
         const [session, setSession] = createSignal(context.session);
         const [actions, setActions] = createSignal(context);
-        const [binding, setBinding] = createSignal<{ key: string; port: FeedRecoveryPort;
+        const [binding, setBinding] = createSignal<{ key: string; actor: string; port: FeedRecoveryPort;
           reply: (id: string, view: "post" | "profile") => FeedRecoveryPort; profile: () => ProfileRecoveryPort;
           edit: (id: string, view: "post" | "profile") => PostEditRecoveryPort }>();
         const [bindingError, setBindingError] = createSignal("");
@@ -239,7 +239,7 @@ export function createYurucommuMobileApp(
                   scope: { product: "yurucommu", hostUrl: currentSession.hostUrl, actorApId: actor, postApId: id, view,
                     ...(currentSession.apiBaseUrl === undefined ? {} : { apiBaseUrl: currentSession.apiBaseUrl }) } });
               };
-              setBinding(previous => previous?.key === key ? previous : { key, port, reply, profile, edit }); setBindingError("");
+              setBinding(previous => previous?.key === key ? previous : { key, actor, port, reply, profile, edit }); setBindingError("");
             } catch { if (live && epoch === bindingEpoch) setBindingError("このアカウントの安全な投稿下書き保存先を確認できませんでした。"); }
           })();
         });
@@ -291,13 +291,37 @@ export function createYurucommuMobileApp(
           )
             return;
           if (
-            (homeLoadSeq > startedSeq &&
-              lastHomeLoadIdentity === startedIdentity &&
-              !lastHomeLoadOk) ||
-            actions().home === undefined
+            homeLoadSeq <= startedSeq ||
+            lastHomeLoadIdentity !== startedIdentity ||
+            !lastHomeLoadOk ||
+            actions().home === undefined ||
+            home() === undefined
           ) {
             throw new Error("ホームの表示を更新できませんでした。");
           }
+        };
+        const readRecoveryHome = async (selected: typeof context.session) => {
+          const startedIdentity = feedSessionIdentity(selected);
+          if (feedSessionIdentity(session()) !== startedIdentity) {
+            throw new Error("投稿結果を確認する本人を確認できませんでした。");
+          }
+          const startedSeq = homeLoadSeq;
+          await actions().refreshHome();
+          if (
+            !current.active ||
+            feedSessionIdentity(session()) !== startedIdentity ||
+            homeLoadSeq <= startedSeq ||
+            lastHomeLoadIdentity !== startedIdentity ||
+            !lastHomeLoadOk ||
+            actions().home === undefined
+          ) {
+            throw new Error("フィードを確認できませんでした。");
+          }
+          const published = home();
+          if (!published) {
+            throw new Error("フィードを確認できませんでした。");
+          }
+          return published;
         };
         const retryReplyRecoveryBinding = () => {
           void (async () => {
@@ -614,14 +638,16 @@ export function createYurucommuMobileApp(
           if (adoptedRoute && requestedRoute() === adoptedRoute)
             setRequestedRoute(undefined);
         });
-        const renderFeed = (port?: FeedRecoveryPort) => (
+        const renderFeed = (selected?: { port: FeedRecoveryPort; actor: string }) => (
           <Feed
-            recovery={port}
+            recovery={selected?.port}
+            recoveryActor={selected?.actor}
             requireRecovery
             home={home()}
             projectPosts={projectHomePosts}
             session={session()}
             refreshHome={refreshHomeAfterMutation}
+            readRecoveryHome={readRecoveryHome}
             likes={likes}
             likeActionsActive={() =>
               notificationState().page === "home" &&
@@ -691,7 +717,7 @@ export function createYurucommuMobileApp(
                   <button type="button" class="text-button" onClick={() => setBindingRetry(value => value + 1)}>投稿下書きの保存先を再確認</button>
                 </div></Show>
                 <Show when={binding()} keyed fallback={renderFeed()}>
-                  {selected => renderFeed(selected.port)}
+                  {selected => renderFeed(selected)}
                 </Show>
                 <BookmarksPreview
                   edits={edits}

@@ -20,7 +20,6 @@ import {
   MobilePreviewSection,
 } from "@takosjp/mobile-kit/solid";
 import {
-  loadHome,
   loadYurucommuMobileBookmarksPage,
   type MobilePost,
   type YurucommuMobileHome,
@@ -68,13 +67,57 @@ export function HostRouteNoticeBanner(props: {
   );
 }
 
+export function createFeedRecoveryOutcomeReader(options: {
+  getSession: () => MobileSession;
+  getHome: () => YurucommuMobileHome | undefined;
+  getExpectedActor: () => string | undefined;
+  isActive?: () => boolean;
+  readRecoveryHome?: (
+    session: MobileSession,
+  ) => Promise<YurucommuMobileHome | undefined>;
+  refreshHome: () => Promise<void>;
+  onPublishedHome: (session: MobileSession, home: YurucommuMobileHome) => void;
+}) {
+  return async () => {
+    const selected = snapshotFeedSession(options.getSession());
+    const expectedActor = options.getExpectedActor();
+    if (!expectedActor) {
+      throw new Error("投稿結果を確認する本人を確認できませんでした。");
+    }
+    const previousHome = options.getHome();
+    const loaded = options.readRecoveryHome
+      ? await options.readRecoveryHome(selected)
+      : (await options.refreshHome(), options.getHome());
+    const published = options.getHome();
+    if (
+      options.isActive?.() === false ||
+      feedSessionIdentity(options.getSession()) !==
+        feedSessionIdentity(selected) ||
+      !published ||
+      published.actor.ap_id !== expectedActor ||
+      (options.readRecoveryHome &&
+        (!loaded ||
+          loaded.actor.ap_id !== expectedActor ||
+          published !== loaded)) ||
+      (previousHome !== undefined && published === previousHome)
+    ) {
+      throw new Error("投稿結果を確認する本人を確認できませんでした。");
+    }
+    options.onPublishedHome(selected, published);
+  };
+}
+
 export function Feed(props: {
   recovery?: FeedRecoveryPort;
+  recoveryActor?: string;
   requireRecovery?: boolean;
   home?: YurucommuMobileHome;
   session: MobileSession;
   isActive?: () => boolean;
   refreshHome: () => Promise<void>;
+  readRecoveryHome?: (
+    session: MobileSession,
+  ) => Promise<YurucommuMobileHome | undefined>;
   likeActionsActive?: () => boolean;
   likes: PostLikeStore;
   projectPosts?: (posts: readonly MobilePost[]) => readonly MobilePost[];
@@ -92,17 +135,26 @@ export function Feed(props: {
     attachmentError: "",
     canSubmit: false,
   });
-  const recoveryActor = props.home?.actor.ap_id;
+  let recoveryActor = props.recoveryActor ?? props.home?.actor.ap_id;
+  createRenderEffect(() => {
+    const nextActor = props.recoveryActor ?? props.home?.actor.ap_id;
+    if (!recoveryActor && nextActor) recoveryActor = nextActor;
+  });
   const controller = createFeedController({
     session: props.session, recovery: props.recovery,
     refreshHome: () => props.refreshHome(),
-    readRecoveryOutcome: async () => {
-      const selected = snapshotFeedSession(props.session);
-      const home = await loadHome(selected);
-      if (!recoveryActor || home.actor.ap_id !== recoveryActor || props.isActive?.() === false ||
-        feedSessionIdentity(props.session) !== feedSessionIdentity(selected)) throw new Error("投稿結果を確認する本人を確認できませんでした。");
-      pager.updateHome(selected, home);
-    },
+    readRecoveryOutcome: createFeedRecoveryOutcomeReader({
+      getSession: () => props.session,
+      getHome: () => props.home,
+      getExpectedActor: () =>
+        props.recoveryActor ?? recoveryActor ?? props.home?.actor.ap_id,
+      isActive: props.isActive,
+      readRecoveryHome: props.readRecoveryHome,
+      refreshHome: () => props.refreshHome(),
+      onPublishedHome: (selected, published) => {
+        pager.updateHome(selected, published);
+      },
+    }),
     isActive: () => props.isActive?.() !== false,
     onChange: setState,
   });

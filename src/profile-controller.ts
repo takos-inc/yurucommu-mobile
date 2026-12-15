@@ -371,6 +371,19 @@ export function createProfileController(options: {
             if (!changedEdit && live() && generation === owner) options.onDeclined?.();
             return false;
           }
+          if (editing) {
+            const discarded = await postController.getPostEditor()?.discardDraft();
+            if (!current(owner) || actorRead !== read) return false;
+            if (discarded === false) {
+              publish({
+                ...previous,
+                loading: false,
+                postsLoading: false,
+                postsLoadingMore: false,
+              });
+              return false;
+            }
+          }
         }
         postController.dispose();
         postController = makePosts();
