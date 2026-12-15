@@ -37,18 +37,19 @@ export function createPostEditController(options: {
     let base: MobileEditablePost | null = null;
     let draft: MobilePostEditForm = { content: "", summary: "" };
     const versions: Record<keyof MobilePostEditForm, number> = { content: 0, summary: 0 };
-    let loading = false, saving = false, needsReload = false, uncertain = false;
+    let loading = false, saving = false, saveDispatched = false, needsReload = false, uncertain = false;
     let error = "", status = "", refreshError = "", pending: AbortController | undefined;
     let attempted: {
         draft: MobilePostEditForm;
         patch: MobilePostEditPatch;
     } | undefined;
+    let attemptedVersions: Record<keyof MobilePostEditForm, number> | undefined;
     let recoveryPort: PostEditRecoveryPort | undefined, recoveryLoaded = !options.recovery, recoveryError = "";
     let recoveryRevision = 0, savedRecoveryRevision = 0, recoverySaving = false;
     let recoveryTimer: ReturnType<typeof setTimeout> | undefined, flushing: Promise<boolean> | undefined;
     let recoveryBase: MobilePostEditForm | undefined, recoveryReviewed = false, confirmingRecovery = false;
     let recoveryConflicts: (keyof MobilePostEditForm)[] = [];
-    let recoveryInvalid = false, reviewingInvalid = false, discardingInvalid = false, invalidReviewEpoch = 0;
+    let recoveryInvalid = false, reviewingInvalid = false, discardingInvalid = false, discardingDraft = false, invalidReviewEpoch = 0;
     let invalidReview: { value: PostEditInvalidRecoveryReview; port: PostEditRecoveryPort; owner: number; revision: number; versions: typeof versions } | undefined;
     const active = () => !disposed && options.isActive?.() !== false;
     const live = () => active() && visible;
@@ -67,17 +68,20 @@ export function createPostEditController(options: {
         }
         const dirty = !!base && fields.some(key => draft[key] !== postEditForm(base!)[key]);
         return { visible, loading, saving, needsReload, uncertain, dirty,
-            canSave: live() && !!base && recoveryLoaded && !recoveryError && !recoverySaving && !confirmingRecovery && !reviewingInvalid && !discardingInvalid && !invalidReview && !loading && !saving && !needsReload && !uncertain && !invalid && Object.keys(changed).length > 0,
+            canSave: live() && !!base && recoveryLoaded && !recoveryError && !recoverySaving && !confirmingRecovery && !reviewingInvalid && !discardingInvalid && !discardingDraft && !invalidReview && !loading && !saving && !needsReload && !uncertain && !invalid && Object.keys(changed).length > 0,
             draft: { ...draft }, base, error: error || invalid, status, refreshError,
             recovery: options.recovery ? { ready: recoveryLoaded, saving: recoverySaving, error: recoveryError,
                 attempted: attempted && { ...attempted.patch }, conflicts: [...recoveryConflicts],
-                canConfirmReview: (!!attempted || !!recoveryConflicts.length) && recoveryReviewed && !loading && !saving && !recoverySaving && !confirmingRecovery && !reviewingInvalid && !discardingInvalid && !invalidReview,
-                canReviewInvalid: live() && recoveryInvalid && !!recoveryPort && !loading && !saving && !recoverySaving && !confirmingRecovery && !reviewingInvalid && !discardingInvalid && !invalidReview,
+                canConfirmReview: (!!attempted || !!recoveryConflicts.length) && recoveryReviewed && !loading && !saving && !recoverySaving && !confirmingRecovery && !reviewingInvalid && !discardingInvalid && !discardingDraft && !invalidReview,
+                canReviewInvalid: live() && recoveryInvalid && !!recoveryPort && !loading && !saving && !recoverySaving && !confirmingRecovery && !reviewingInvalid && !discardingInvalid && !discardingDraft && !invalidReview,
                 reviewingInvalid, discardingInvalid, invalidReview: !!invalidReview } : undefined };
     }
-    function merge(post: MobileEditablePost, resetVersions?: typeof versions) {
+    function merge(post: MobileEditablePost, resetVersions?: typeof versions, editedSince?: typeof versions) {
         const previous = base ? postEditForm(base) : null, next = postEditForm(post), kept = { ...draft };
         for (const key of fields) {
+            if (editedSince && versions[key] !== editedSince[key]) continue;
+            if (!resetVersions && attempted && key in attempted.patch && attemptedVersions && versions[key] !== attemptedVersions[key])
+                continue;
             if (resetVersions ? versions[key] === resetVersions[key] :
                 !previous || draft[key] === previous[key] ||
                     (attempted && key in attempted.patch && draft[key] === attempted.draft[key] && next[key] === attempted.patch[key]))
@@ -98,8 +102,9 @@ export function createPostEditController(options: {
         }
     }
     async function read(resetVersions?: typeof versions): Promise<boolean> {
-        if (!live() || loading || saving || confirmingRecovery || reviewingInvalid || discardingInvalid)
+        if (!live() || loading || saving || confirmingRecovery || reviewingInvalid || discardingInvalid || discardingDraft)
             return false;
+        const readVersions = { ...versions };
         const owner = ++generation, abort = new AbortController(), recovering = uncertain;
         pending = abort;
         loading = true;
@@ -128,8 +133,21 @@ export function createPostEditController(options: {
                     const saved = await port.load(); if (!current(owner)) return false;
                     restored = !!saved; base = post; draft = postEditForm(post);
                     if (saved) {
-                        for (const key of fields) if (saved.draft[key] !== saved.base[key]) draft[key] = saved.draft[key];
-                        attempted = saved.attempted; recoveryBase = { ...saved.base };
+                        attempted = saved.attempted;
+                        attemptedVersions = saved.attempted ? { ...versions } : undefined;
+                        for (const key of fields) {
+                            const editedAfterAttempt =
+                                !!saved.attempted &&
+                                key in saved.attempted.patch &&
+                                saved.draft[key] !== saved.attempted.draft[key];
+                            if (saved.draft[key] !== saved.base[key] || editedAfterAttempt) {
+                                draft[key] = saved.draft[key];
+                            }
+                            if (editedAfterAttempt) {
+                                versions[key]++;
+                            }
+                        }
+                        recoveryBase = { ...saved.base };
                     }
                     recoveryLoaded = true; recoveryError = ""; recoveryInvalid = false;
                 } catch (cause) {
@@ -147,7 +165,7 @@ export function createPostEditController(options: {
                     if (saved !== null) throw new PostEditRecoveryError("changed");
                     recoveryInvalid = false; recoveryError = "";
                 }
-                merge(post, resetVersions);
+                merge(post, resetVersions, resetVersions ? undefined : readVersions);
             }
             loading = false;
             if (options.recovery) {
@@ -159,7 +177,7 @@ export function createPostEditController(options: {
                 uncertain = !!attempted; needsReload = uncertain || recoveryConflicts.length > 0;
                 recoveryReviewed = needsReload && !firstRead;
                 if (restored || resetVersions || getState().dirty || attempted || recoveryBase) changedRecovery();
-            } else { attempted = undefined; needsReload = false; uncertain = false; }
+            } else { attempted = undefined; attemptedVersions = undefined; needsReload = false; uncertain = false; }
             status = getState().dirty ? "現在の保存状態を確認しました。入力中の変更はまだ保存されていません。" : "現在の保存状態を確認しました。";
             options.onReceipt?.(post);
             if (!current(owner))
@@ -193,7 +211,7 @@ export function createPostEditController(options: {
         await read();
     }
     function setField(key: keyof MobilePostEditForm, value: string) {
-        if (!live() || loading || confirmingRecovery || !recoveryLoaded || (key !== "content" && key !== "summary") || typeof value !== "string")
+        if (!live() || loading || confirmingRecovery || discardingDraft || !recoveryLoaded || (key !== "content" && key !== "summary") || typeof value !== "string")
             return;
         draft = { ...draft, [key]: value };
         versions[key]++;
@@ -210,27 +228,37 @@ export function createPostEditController(options: {
         const owner = ++generation, abort = new AbortController();
         pending = abort;
         attempted = { draft: submitted, patch: changed };
+        attemptedVersions = { ...resetVersions };
         saving = true;
+        saveDispatched = false;
         error = "";
         status = "";
         refreshError = "";
         publish();
         if (!current(owner))
             return;
-        let dispatched = false;
+        let checkpointed = false, dispatched = false;
         try {
             if (options.recovery) {
                 changedRecovery();
                 if (!await flushRecovery()) throw new MobilePostEditError("送信前に投稿編集の復旧情報を保存してください。", "not_applied");
                 if (!current(owner)) return;
             }
-            dispatched = true;
-            const post = await saveMobilePostEdit(session, before, changed, abort.signal);
+            checkpointed = true;
+            const post = await saveMobilePostEdit(session, before, changed, abort.signal, () => {
+                dispatched = true;
+                if (current(owner) && pending === abort) {
+                    saveDispatched = true;
+                    uncertain = true;
+                }
+            });
             if (!current(owner))
                 return;
             merge(post, resetVersions);
             attempted = undefined;
+            attemptedVersions = undefined;
             saving = false;
+            saveDispatched = false;
             needsReload = false;
             uncertain = false;
             if (options.recovery) { recoveryBase = undefined; recoveryReviewed = false; recoveryConflicts = []; changedRecovery(); await flushRecovery(); }
@@ -250,43 +278,149 @@ export function createPostEditController(options: {
         }
         catch (cause) {
             if (current(owner)) {
+                const isUncertain =
+                    checkpointed &&
+                    !(cause instanceof MobilePostEditError && cause.outcome === "not_applied");
                 saving = false;
+                saveDispatched = false;
                 needsReload = true;
-                uncertain = !(cause instanceof MobilePostEditError && cause.outcome === "not_applied");
-                if (!uncertain)
+                uncertain = isUncertain;
+                if (!isUncertain) {
                     attempted = undefined;
-                error = uncertain ? `保存結果が不明です。自動再送せず、現在の保存状態を確認してください。 ${message(cause)}` : message(cause);
+                    attemptedVersions = undefined;
+                }
+                error = isUncertain ? `保存結果が不明です。自動再送せず、現在の保存状態を確認してください。 ${message(cause)}` : message(cause);
                 if (options.recovery) { recoveryReviewed = false; changedRecovery(); if (dispatched || !recoveryError) await flushRecovery(); }
                 publish();
             }
         }
         finally {
-            if (pending === abort)
+            if (pending === abort) {
                 pending = undefined;
+                saveDispatched = false;
+            }
         }
     }
     function pause() {
         if (disposed)
             return;
+        const wasDispatched = saveDispatched;
+        saveDispatched = false;
         generation++;
         pending?.abort();
         pending = undefined;
         if (loading || saving) {
-            needsReload = true;
-            uncertain ||= saving;
-            error = saving ? "保存結果が不明です。現在の保存状態を確認してください。" : "投稿の読み込みを中断しました。";
+            if (saving && !wasDispatched) {
+                attempted = undefined;
+                attemptedVersions = undefined;
+                uncertain = false;
+                if (options.recovery && recoveryLoaded) recoveryRevision++;
+                error = "投稿の保存を中断しました。";
+            } else {
+                needsReload = true;
+                uncertain ||= saving;
+                error = saving ? "保存結果が不明です。現在の保存状態を確認してください。" : "投稿の読み込みを中断しました。";
+            }
         }
         loading = false;
         saving = false;
         recoveryReviewed = false;
         invalidReview = undefined;
-        if (recoveryLoaded && !recoveryInvalid && savedRecoveryRevision !== recoveryRevision) void flushRecovery();
+        if (!discardingDraft && recoveryLoaded && !recoveryInvalid && savedRecoveryRevision !== recoveryRevision) void flushRecovery();
         clearTimeout(recoveryTimer); recoveryTimer = undefined;
         visible = false;
         publish();
     }
+    async function discardDraft(): Promise<boolean> {
+        if (disposed || discardingDraft) return false;
+        if (options.recovery && (!recoveryLoaded || recoveryInvalid)) return false;
+        discardingDraft = true;
+        clearTimeout(recoveryTimer);
+        recoveryTimer = undefined;
+        const wasDispatched = saveDispatched;
+        saveDispatched = false;
+        generation++;
+        pending?.abort();
+        pending = undefined;
+        if (saving) {
+            saving = false;
+            if (!wasDispatched) {
+                attempted = undefined;
+                attemptedVersions = undefined;
+                uncertain = false;
+            }
+        }
+        const retainedAttempted = attempted;
+        loading = false;
+        invalidReview = undefined;
+        recoveryReviewed = false;
+        try {
+            if (flushing) {
+                await flushing.catch(() => false);
+                if (disposed) return false;
+            }
+            if (options.recovery && (!recoveryLoaded || recoveryInvalid || !recoveryPort || !base)) {
+                return false;
+            }
+            const cleanBase = base ? postEditForm(base) : { content: "", summary: "" };
+            const nextBase = retainedAttempted && recoveryBase ? { ...recoveryBase } : { ...cleanBase };
+            const nextDraft: MobilePostEditForm = retainedAttempted
+                ? {
+                    content: "content" in retainedAttempted.patch ? retainedAttempted.draft.content : nextBase.content,
+                    summary: "summary" in retainedAttempted.patch ? retainedAttempted.draft.summary : nextBase.summary,
+                }
+                : { ...cleanBase };
+            if (options.recovery && recoveryLoaded && !recoveryInvalid && recoveryPort && base) {
+                recoverySaving = true;
+                publish();
+                try {
+                    const data: PostEditRecoverySnapshot = {
+                        base: { ...nextBase },
+                        draft: { ...nextDraft },
+                        ...(retainedAttempted
+                            ? {
+                                attempted: {
+                                    draft: { ...retainedAttempted.draft },
+                                    patch: { ...retainedAttempted.patch },
+                                },
+                            }
+                            : {}),
+                    };
+                    await recoveryPort.save(data);
+                    if (disposed) return false;
+                } catch (cause) {
+                    if (!disposed) {
+                        recoveryInvalid ||= cause instanceof PostEditRecoveryError && cause.code === "invalid-data";
+                        recoveryError = "投稿編集の下書きを破棄できませんでした。元の投稿へ戻って再試行してください。";
+                    }
+                    return false;
+                } finally {
+                    recoverySaving = false;
+                }
+                recoveryRevision++;
+                savedRecoveryRevision = recoveryRevision;
+                recoveryError = "";
+            }
+            draft = { ...nextDraft };
+            versions.content++;
+            versions.summary++;
+            attempted = retainedAttempted;
+            attemptedVersions = retainedAttempted ? { ...versions } : undefined;
+            uncertain = !!retainedAttempted;
+            needsReload = !!retainedAttempted;
+            recoveryBase = retainedAttempted ? nextBase : undefined;
+            recoveryConflicts = [];
+            if (!retainedAttempted) error = "";
+            status = "";
+            refreshError = "";
+            return true;
+        } finally {
+            discardingDraft = false;
+            if (!disposed) publish();
+        }
+    }
     async function discardAndReload() {
-        if (!live() || loading || saving || confirmingRecovery || (options.recovery && (!!attempted || recoveryConflicts.length > 0)))
+        if (!live() || loading || saving || confirmingRecovery || discardingDraft || (options.recovery && (!!attempted || recoveryConflicts.length > 0)))
             return;
         const owner = generation, resetVersions = { ...versions };
         let accepted = false;
@@ -303,18 +437,18 @@ export function createPostEditController(options: {
         pause();
         const finalWrite = flushing;
         disposed = true;
-        const release = () => { base = null; draft = { content: "", summary: "" }; attempted = undefined; recoveryBase = undefined; };
+        const release = () => { base = null; draft = { content: "", summary: "" }; attempted = undefined; attemptedVersions = undefined; recoveryBase = undefined; };
         if (finalWrite) void finalWrite.then(release, release); else release();
     }
     function changedRecovery() {
         recoveryRevision++;
-        if (!options.recovery || !recoveryLoaded || recoveryError || disposed) return;
+        if (!options.recovery || !recoveryLoaded || recoveryError || discardingDraft || disposed) return;
         clearTimeout(recoveryTimer); recoveryTimer = setTimeout(() => { recoveryTimer = undefined; void flushRecovery(); }, 150);
     }
     function flushRecovery(): Promise<boolean> {
         clearTimeout(recoveryTimer); recoveryTimer = undefined;
         if (flushing) return flushing;
-        if (!options.recovery || disposed || !recoveryLoaded || !base || !recoveryPort || reviewingInvalid || discardingInvalid) return Promise.resolve(false);
+        if (!options.recovery || disposed || !recoveryLoaded || !base || !recoveryPort || reviewingInvalid || discardingInvalid || discardingDraft) return Promise.resolve(false);
         recoverySaving = true;
         flushing = Promise.resolve().then(async () => {
             try {
@@ -342,7 +476,7 @@ export function createPostEditController(options: {
         const owner = generation; confirmingRecovery = true; recoveryRevision++;
         try {
             if (await flushRecovery() && current(owner)) {
-                attempted = undefined; uncertain = false; needsReload = false; recoveryReviewed = false; recoveryBase = undefined; recoveryConflicts = [];
+                attempted = undefined; attemptedVersions = undefined; uncertain = false; needsReload = false; recoveryReviewed = false; recoveryBase = undefined; recoveryConflicts = [];
                 status = "現在の保存内容を確認しました。残った入力は、保存ボタンを押すまで送信しません。";
             }
         } finally { confirmingRecovery = false; publish(); }
@@ -362,7 +496,7 @@ export function createPostEditController(options: {
     }
     async function discardInvalidRecovery() {
         const review = invalidReview;
-        if (!review || !current(review.owner) || recoveryPort !== review.port || loading || saving || recoverySaving || confirmingRecovery || reviewingInvalid || discardingInvalid) return;
+        if (!review || !current(review.owner) || recoveryPort !== review.port || loading || saving || recoverySaving || confirmingRecovery || reviewingInvalid || discardingInvalid || discardingDraft) return;
         invalidReview = undefined;
         if (review.revision !== recoveryRevision || fields.some(key => review.versions[key] !== versions[key])) {
             recoveryError = "入力が変わったため破棄を中止しました。現在の入力を保持しています。もう一度確認してください。";
@@ -384,7 +518,7 @@ export function createPostEditController(options: {
         if (discardingInvalid) return;
         invalidReview = undefined; invalidReviewEpoch++; publish();
     }
-    return { getState, show, setField, save, reload: () => read(), discardAndReload, pause, hide: pause, dispose, flushRecovery, confirmRecoveryReview,
+    return { getState, show, setField, save, reload: () => read(), discardDraft, discardAndReload, pause, hide: pause, dispose, flushRecovery, confirmRecoveryReview,
         reviewInvalidRecovery, discardInvalidRecovery, cancelInvalidRecoveryReview,
         getRevision: () => JSON.stringify([generation, versions.content, versions.summary]),
         hasDraft: () => getState().dirty || uncertain || saving };

@@ -2,16 +2,22 @@ package jp.takos.mobile.push
 
 import android.Manifest
 import android.app.Activity
+import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
-import app.tauri.annotation.Permission
-import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
@@ -19,9 +25,9 @@ import app.tauri.plugin.Plugin
 import com.google.firebase.FirebaseApp
 import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
-private const val NOTIFICATION_PERMISSION_ALIAS = "notifications"
 private const val TAP_HANDLED_EXTRA = "jp.takos.mobile.push.TAP_HANDLED"
 private const val MAX_INSTALLATION_ID_LENGTH = 4096
 private const val REGISTRATION_REQUEST_TIMEOUT_MILLIS = 20_000L
@@ -31,129 +37,372 @@ class PushEventRequest {
     var event: String = ""
 }
 
-@TauriPlugin(
-    permissions = [
-        Permission(
-            strings = [Manifest.permission.POST_NOTIFICATIONS],
-            alias = NOTIFICATION_PERMISSION_ALIAS,
-        ),
-    ],
-)
-class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
+@TauriPlugin
+class MobilePushPlugin(activity: Activity) : Plugin(activity) {
+    private val hostActivityClass = activity.javaClass
+    private val application: Application = activity.application
+    private val applicationContext = activity.applicationContext
+    private val lifecycleRegistered = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val permissionLock = Any()
+
+    @Volatile
+    private var currentActivityRef: WeakReference<Activity> = WeakReference(activity)
+    private var permissionLauncherActivityRef: WeakReference<ComponentActivity>? = null
+    private var permissionLauncher: ActivityResultLauncher<String>? = null
+    private val pendingPermissionInvokes = mutableListOf<Invoke>()
+    private var permissionRequestInFlight = false
+
+    private val activityLifecycleCallbacks =
+        object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(
+                next: Activity,
+                savedInstanceState: Bundle?,
+            ) {
+                // Do not re-attach in onActivityCreated: if Tauri replaces the
+                // plugin instance during the new Activity's onCreate, the
+                // replacement's load() will retire this instance before
+                // onActivityStarted/onActivityResumed runs.
+                if (MobilePushRuntime.isRetired(this@MobilePushPlugin)) {
+                    retirePermissionLauncher(null, cancelPending = true)
+                    unregisterLifecycleCallbacks()
+                }
+            }
+
+            override fun onActivityStarted(next: Activity) {
+                adoptLiveActivityIfRetained(next)
+            }
+
+            override fun onActivityResumed(next: Activity) {
+                adoptLiveActivityIfRetained(next)
+            }
+
+            override fun onActivityPaused(next: Activity) {}
+
+            override fun onActivityStopped(next: Activity) {}
+
+            override fun onActivitySaveInstanceState(
+                next: Activity,
+                outState: Bundle,
+            ) {}
+
+            override fun onActivityDestroyed(destroyed: Activity) {
+                handleDestroyedActivity(destroyed)
+            }
+        }
+
+    private fun ensureLifecycleRegistered() {
+        if (lifecycleRegistered.compareAndSet(false, true)) {
+            application.registerActivityLifecycleCallbacks(activityLifecycleCallbacks)
+        }
+    }
+
+    private fun unregisterLifecycleCallbacks() {
+        if (lifecycleRegistered.compareAndSet(true, false)) {
+            application.unregisterActivityLifecycleCallbacks(activityLifecycleCallbacks)
+        }
+    }
+
+    private fun liveActivity(): Activity? =
+        currentActivityRef.get()?.takeUnless { it.isDestroyed || it.isFinishing }
+
+    private fun handleDestroyedActivity(destroyed: Activity) {
+        if (MobilePushRuntime.isRetired(this)) {
+            retirePermissionLauncher(destroyed, cancelPending = true)
+            unregisterLifecycleCallbacks()
+            return
+        }
+        val isCurrent = currentActivityRef.get() === destroyed
+        if (!isCurrent) return
+        val finalTeardown = destroyed.isFinishing && !destroyed.isChangingConfigurations
+        retirePermissionLauncher(
+            destroyed,
+            cancelPending = true,
+        )
+        currentActivityRef = WeakReference(null)
+        MobilePushRuntime.detach(this, finalTeardown = finalTeardown)
+        if (finalTeardown) {
+            unregisterLifecycleCallbacks()
+        }
+    }
+
+    private fun adoptLiveActivityIfRetained(next: Activity) {
+        if (MobilePushRuntime.isRetired(this)) {
+            retirePermissionLauncher(null, cancelPending = true)
+            unregisterLifecycleCallbacks()
+            return
+        }
+        if (next.javaClass != hostActivityClass) return
+        val replacedActivity = next !== currentActivityRef.get()
+        currentActivityRef = WeakReference(next)
+        bindPermissionLauncher(next)
+        MobilePushRuntime.attach(
+            this,
+            resetListeners = replacedActivity,
+        )
+        handleNotificationTap(next.intent)
+    }
+
+    private fun bindPermissionLauncher(target: Activity) {
+        val componentActivity = target as? ComponentActivity ?: return
+        val cancelledInvokes = synchronized(permissionLock) {
+            if (
+                permissionLauncherActivityRef?.get() === componentActivity &&
+                permissionLauncher != null
+            ) {
+                return
+            }
+            permissionLauncher?.unregister()
+            permissionLauncher = null
+            permissionLauncherActivityRef = null
+            val abandoned =
+                if (permissionRequestInFlight) {
+                    permissionRequestInFlight = false
+                    val copy = pendingPermissionInvokes.toList()
+                    pendingPermissionInvokes.clear()
+                    copy
+                } else {
+                    emptyList()
+                }
+            if (!componentActivity.isDestroyed && !componentActivity.isFinishing) {
+                val key =
+                    "jp.takos.mobile.push.POST_NOTIFICATIONS.${System.identityHashCode(this)}.${System.identityHashCode(componentActivity)}"
+                permissionLauncherActivityRef = WeakReference(componentActivity)
+                permissionLauncher =
+                    componentActivity.activityResultRegistry.register(
+                        key,
+                        ActivityResultContracts.RequestPermission(),
+                    ) { granted: Boolean ->
+                        onNotificationPermissionResult(granted)
+                    }
+            }
+            abandoned
+        }
+        for (pending in cancelledInvokes) {
+            pending.reject("Notification permission request was interrupted.")
+        }
+    }
+
+    private fun retirePermissionLauncher(
+        destroyed: Activity?,
+        cancelPending: Boolean,
+    ) {
+        val cancelledInvokes = synchronized(permissionLock) {
+            val bound = permissionLauncherActivityRef?.get()
+            if (destroyed == null || bound == null || bound === destroyed) {
+                permissionLauncher?.unregister()
+                permissionLauncher = null
+                permissionLauncherActivityRef = null
+            }
+            if (cancelPending && permissionRequestInFlight) {
+                permissionRequestInFlight = false
+                val copy = pendingPermissionInvokes.toList()
+                pendingPermissionInvokes.clear()
+                copy
+            } else {
+                emptyList()
+            }
+        }
+        for (pending in cancelledInvokes) {
+            pending.reject("Notification permission request was interrupted.")
+        }
+    }
+
+    private fun onNotificationPermissionResult(granted: Boolean) {
+        val invokes = synchronized(permissionLock) {
+            permissionRequestInFlight = false
+            val copy = pendingPermissionInvokes.toList()
+            pendingPermissionInvokes.clear()
+            copy
+        }
+        for (pending in invokes) {
+            resolvePermission(pending, granted)
+        }
+    }
+
+    private fun onNotificationPermissionLaunchFailed() {
+        val invokes = synchronized(permissionLock) {
+            permissionRequestInFlight = false
+            val copy = pendingPermissionInvokes.toList()
+            pendingPermissionInvokes.clear()
+            copy
+        }
+        for (pending in invokes) {
+            pending.reject("Notification permission request could not be launched.")
+        }
+    }
+
     override fun load(webView: WebView) {
         super.load(webView)
+        val target = (webView.context as? Activity) ?: currentActivityRef.get()
+        if (target != null) {
+            currentActivityRef = WeakReference(target)
+            ensureLifecycleRegistered()
+            bindPermissionLauncher(target)
+        }
+        MobilePushRuntime.attach(this, resetListeners = true)
+        handleNotificationTap(target?.intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        if (MobilePushRuntime.isRetired(this)) return
+        if (liveActivity() != null) {
+            MobilePushRuntime.attach(this)
+        }
+        handleNotificationTap(intent)
+    }
+
+    override fun onRestart(activity: AppCompatActivity) {
+        if (MobilePushRuntime.isRetired(this)) return
+        currentActivityRef = WeakReference(activity)
+        ensureLifecycleRegistered()
+        bindPermissionLauncher(activity)
         MobilePushRuntime.attach(this)
         handleNotificationTap(activity.intent)
     }
 
-    override fun onNewIntent(intent: Intent) {
-        handleNotificationTap(intent)
-    }
-
     override fun onResume() {
-        handleNotificationTap(activity.intent)
+        if (MobilePushRuntime.isRetired(this)) return
+        val live = liveActivity() ?: return
+        bindPermissionLauncher(live)
+        MobilePushRuntime.attach(this)
+        handleNotificationTap(live.intent)
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
-        MobilePushRuntime.detach(this)
+        handleDestroyedActivity(activity)
     }
 
     @Command
     fun requestPermission(invoke: Invoke) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            resolvePermission(invoke, true)
-            return
+        MobilePushRuntime.runOnMainThread {
+            val liveActivity = liveActivity()
+            if (liveActivity == null) {
+                invoke.reject("Activity is unavailable for notification permission request.")
+                return@runOnMainThread
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                val enabled =
+                    NotificationManagerCompat.from(liveActivity).areNotificationsEnabled()
+                resolvePermission(invoke, enabled)
+                return@runOnMainThread
+            }
+            val alreadyGranted =
+                ContextCompat.checkSelfPermission(
+                    liveActivity,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+            if (alreadyGranted) {
+                val enabled =
+                    NotificationManagerCompat.from(liveActivity).areNotificationsEnabled()
+                resolvePermission(invoke, enabled)
+                return@runOnMainThread
+            }
+            bindPermissionLauncher(liveActivity)
+            val launcher = synchronized(permissionLock) {
+                if (permissionLauncherActivityRef?.get() !== liveActivity) null
+                else permissionLauncher
+            }
+            if (launcher == null) {
+                invoke.reject("Notification permission launcher is unavailable.")
+                return@runOnMainThread
+            }
+            val shouldLaunch = synchronized(permissionLock) {
+                pendingPermissionInvokes.add(invoke)
+                if (permissionRequestInFlight) {
+                    false
+                } else {
+                    permissionRequestInFlight = true
+                    true
+                }
+            }
+            if (shouldLaunch) {
+                try {
+                    launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: IllegalStateException) {
+                    onNotificationPermissionLaunchFailed()
+                }
+            }
         }
-        activity.runOnUiThread {
-            requestPermissionForAlias(
-                NOTIFICATION_PERMISSION_ALIAS,
-                invoke,
-                "requestPermissionCallback",
-            )
-        }
-    }
-
-    @PermissionCallback
-    fun requestPermissionCallback(invoke: Invoke) {
-        val granted =
-            getPermissionState(NOTIFICATION_PERMISSION_ALIAS)
-                .toString()
-                .equals("granted", ignoreCase = true)
-        resolvePermission(invoke, granted)
     }
 
     @Command
     fun getToken(invoke: Invoke) {
-        if (FirebaseApp.getApps(activity).isEmpty()) {
-            invoke.reject("FCM is not configured for this build.")
-            return
-        }
-        val generation = MobilePushRuntime.beginRegistration()
-        val registrationTask =
-            try {
-                FirebaseMessaging.getInstance().register()
-            } catch (_: IllegalStateException) {
-                MobilePushRuntime.disableRegistration()
+        MobilePushRuntime.runOnMainThread {
+            if (!isFirebaseInitialized()) {
                 invoke.reject("FCM is not configured for this build.")
-                return
+                return@runOnMainThread
             }
-        val completed = AtomicBoolean(false)
-        val handler = Handler(Looper.getMainLooper())
-        val timeout = Runnable {
-            if (completed.compareAndSet(false, true)) {
-                invoke.reject("FCM registration request timed out.")
-            }
-        }
-        handler.postDelayed(timeout, REGISTRATION_REQUEST_TIMEOUT_MILLIS)
-        registrationTask.addOnCompleteListener { registration ->
-            if (!MobilePushRuntime.isRegistrationCurrent(generation)) {
-                settleCancelledRegistration(invoke, completed, handler, timeout)
-                ensureUnregisteredWhenInactive()
-                return@addOnCompleteListener
-            }
-            if (!registration.isSuccessful) {
-                settleUnavailableRegistration(invoke, completed, handler, timeout)
-                return@addOnCompleteListener
-            }
-            val installationTask =
+            val generation = MobilePushRuntime.beginRegistration()
+            val registrationTask =
                 try {
-                    if (FirebaseApp.getApps(activity).isEmpty()) {
-                        null
-                    } else {
-                        FirebaseInstallations.getInstance().id
-                    }
+                    FirebaseMessaging.getInstance().register()
                 } catch (_: IllegalStateException) {
-                    null
+                    MobilePushRuntime.disableRegistrationIfCurrent(generation)
+                    invoke.reject("FCM is not configured for this build.")
+                    return@runOnMainThread
                 }
-            if (installationTask == null) {
-                settleUnavailableRegistration(invoke, completed, handler, timeout)
-                return@addOnCompleteListener
+            val completed = AtomicBoolean(false)
+            val timeout = Runnable {
+                if (completed.compareAndSet(false, true)) {
+                    invoke.reject("FCM registration request timed out.")
+                }
             }
-            installationTask.addOnCompleteListener { installation ->
+            mainHandler.postDelayed(timeout, REGISTRATION_REQUEST_TIMEOUT_MILLIS)
+            registrationTask.addOnCompleteListener { registration ->
                 if (!MobilePushRuntime.isRegistrationCurrent(generation)) {
-                    settleCancelledRegistration(invoke, completed, handler, timeout)
+                    settleCancelledRegistration(invoke, completed, mainHandler, timeout)
                     ensureUnregisteredWhenInactive()
                     return@addOnCompleteListener
                 }
-                if (!installation.isSuccessful) {
-                    settleUnavailableRegistration(invoke, completed, handler, timeout)
+                if (!registration.isSuccessful) {
+                    disableFailedRegistration(generation, unregisterOnDevice = false)
+                    settleUnavailableRegistration(invoke, completed, mainHandler, timeout)
                     return@addOnCompleteListener
                 }
-                val installationId = installation.result?.trim()
-                if (
-                    installationId.isNullOrEmpty() ||
-                    installationId.length > MAX_INSTALLATION_ID_LENGTH ||
-                    installationId.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }
-                ) {
-                    settleUnavailableRegistration(invoke, completed, handler, timeout)
+                val installationTask =
+                    try {
+                        if (!isFirebaseInitialized()) {
+                            null
+                        } else {
+                            FirebaseInstallations.getInstance().id
+                        }
+                    } catch (_: IllegalStateException) {
+                        null
+                    }
+                if (installationTask == null) {
+                    disableFailedRegistration(generation, unregisterOnDevice = true)
+                    settleUnavailableRegistration(invoke, completed, mainHandler, timeout)
                     return@addOnCompleteListener
                 }
-                val payload = registrationPayload(installationId)
-                if (completed.compareAndSet(false, true)) {
-                    handler.removeCallbacks(timeout)
-                    invoke.resolve(payload)
-                } else {
-                    MobilePushRuntime.publish(EVENT_TOKEN_REFRESH, payload)
+                installationTask.addOnCompleteListener { installation ->
+                    if (!MobilePushRuntime.isRegistrationCurrent(generation)) {
+                        settleCancelledRegistration(invoke, completed, mainHandler, timeout)
+                        ensureUnregisteredWhenInactive()
+                        return@addOnCompleteListener
+                    }
+                    if (!installation.isSuccessful) {
+                        disableFailedRegistration(generation, unregisterOnDevice = true)
+                        settleUnavailableRegistration(invoke, completed, mainHandler, timeout)
+                        return@addOnCompleteListener
+                    }
+                    val installationId = installation.result?.trim()
+                    if (
+                        installationId.isNullOrEmpty() ||
+                        installationId.length > MAX_INSTALLATION_ID_LENGTH ||
+                        installationId.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }
+                    ) {
+                        disableFailedRegistration(generation, unregisterOnDevice = true)
+                        settleUnavailableRegistration(invoke, completed, mainHandler, timeout)
+                        return@addOnCompleteListener
+                    }
+                    val payload = registrationPayload(installationId)
+                    if (completed.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(timeout)
+                        invoke.resolve(payload)
+                    } else {
+                        MobilePushRuntime.publish(EVENT_TOKEN_REFRESH, payload)
+                    }
                 }
             }
         }
@@ -161,38 +410,39 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun unregister(invoke: Invoke) {
-        val generation = MobilePushRuntime.disableRegistration()
-        if (FirebaseApp.getApps(activity).isEmpty()) {
-            invoke.resolve()
-            return
-        }
-        val unregisterTask =
-            try {
-                FirebaseMessaging.getInstance().unregister()
-            } catch (_: IllegalStateException) {
+        MobilePushRuntime.runOnMainThread {
+            val generation = MobilePushRuntime.disableRegistration()
+            if (!isFirebaseInitialized()) {
                 invoke.resolve()
-                return
+                return@runOnMainThread
             }
-        val completed = AtomicBoolean(false)
-        val handler = Handler(Looper.getMainLooper())
-        val timeout = Runnable {
-            if (completed.compareAndSet(false, true)) {
-                invoke.reject("FCM unregistration request timed out.")
+            val unregisterTask =
+                try {
+                    FirebaseMessaging.getInstance().unregister()
+                } catch (_: IllegalStateException) {
+                    invoke.resolve()
+                    return@runOnMainThread
+                }
+            val completed = AtomicBoolean(false)
+            val timeout = Runnable {
+                if (completed.compareAndSet(false, true)) {
+                    invoke.reject("FCM unregistration request timed out.")
+                }
             }
-        }
-        handler.postDelayed(timeout, REGISTRATION_REQUEST_TIMEOUT_MILLIS)
-        unregisterTask.addOnCompleteListener { task ->
-            if (completed.compareAndSet(false, true)) {
-                handler.removeCallbacks(timeout)
-                if (task.isSuccessful) invoke.resolve()
-                else invoke.reject("FCM unregistration failed.")
-            }
-            if (MobilePushRuntime.shouldRestoreAfterUnregister(generation)) {
-                if (FirebaseApp.getApps(activity).isNotEmpty()) {
-                    try {
-                        FirebaseMessaging.getInstance().register()
-                    } catch (_: IllegalStateException) {
-                        // Ignore when FirebaseApp is unavailable.
+            mainHandler.postDelayed(timeout, REGISTRATION_REQUEST_TIMEOUT_MILLIS)
+            unregisterTask.addOnCompleteListener { task ->
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeout)
+                    if (task.isSuccessful) invoke.resolve()
+                    else invoke.reject("FCM unregistration failed.")
+                }
+                if (MobilePushRuntime.shouldRestoreAfterUnregister(generation)) {
+                    if (isFirebaseInitialized()) {
+                        try {
+                            FirebaseMessaging.getInstance().register()
+                        } catch (_: IllegalStateException) {
+                            // Ignore when FirebaseApp is unavailable.
+                        }
                     }
                 }
             }
@@ -202,15 +452,18 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun activateEvent(invoke: Invoke) {
         val event = validatedEvent(invoke) ?: return
-        MobilePushRuntime.activate(event, this)
-        invoke.resolve()
+        MobilePushRuntime.activate(event, this) { activated ->
+            if (activated) invoke.resolve()
+            else invoke.reject("Mobile push plugin is not attached.")
+        }
     }
 
     @Command
     fun deactivateEvent(invoke: Invoke) {
         val event = validatedEvent(invoke) ?: return
-        MobilePushRuntime.deactivate(event, this)
-        invoke.resolve()
+        MobilePushRuntime.deactivate(event, this) {
+            invoke.resolve()
+        }
     }
 
     internal fun emit(event: String, payload: JSObject) {
@@ -243,11 +496,36 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.reject("FCM installation registration is unavailable.")
     }
 
+    private fun isFirebaseInitialized(): Boolean =
+        FirebaseApp.getApps(applicationContext).isNotEmpty()
+
+    private fun disableFailedRegistration(
+        generation: Long,
+        unregisterOnDevice: Boolean,
+    ) {
+        if (!MobilePushRuntime.disableRegistrationIfCurrent(generation)) return
+        if (unregisterOnDevice) {
+            ensureUnregisteredWhenInactive()
+        }
+    }
+
     private fun ensureUnregisteredWhenInactive() {
         if (!MobilePushRuntime.acceptsRegistrationEvents()) {
-            if (FirebaseApp.getApps(activity).isEmpty()) return
+            val inactiveGeneration = MobilePushRuntime.currentRegistrationGeneration()
+            if (!isFirebaseInitialized()) return
             try {
                 FirebaseMessaging.getInstance().unregister()
+                    .addOnCompleteListener {
+                        if (MobilePushRuntime.shouldRestoreAfterUnregister(inactiveGeneration)) {
+                            if (isFirebaseInitialized()) {
+                                try {
+                                    FirebaseMessaging.getInstance().register()
+                                } catch (_: IllegalStateException) {
+                                    // Ignore when FirebaseApp is unavailable.
+                                }
+                            }
+                        }
+                    }
             } catch (_: IllegalStateException) {
                 // Ignore when FirebaseApp is unavailable.
             }

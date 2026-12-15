@@ -210,10 +210,11 @@ test("P0-04: all 18 iOS AppIcon PNGs are strictly opaque RGB (colorType=2) with 
   }
 });
 
-test("P0-05: native.ts wires createTauriSafeFetch and biometric.checkStatus", () => {
+test("P0-05: native.ts wires installTauriSafeGlobalFetch and biometric.checkStatus", () => {
   const nativeSource = readFileSync(path.resolve("src/native.ts"), "utf8");
-  expect(nativeSource).toContain("createTauriSafeFetch");
-  expect(nativeSource).toContain("createTauriSafeFetch(tauriFetch)");
+  expect(nativeSource).toContain("installTauriSafeGlobalFetch");
+  expect(nativeSource).toContain("installTauriSafeGlobalFetch(tauriFetch)");
+  expect(nativeSource).not.toMatch(/globalThis\.fetch\s*=/);
   expect(nativeSource).toContain("checkStatus");
 });
 
@@ -332,10 +333,11 @@ test("P1-08, P1-12, P2-Firebase/BoM, P2-CSP: native Android/iOS hardening and ta
     ),
     "utf8",
   );
-  expect(pluginKt).toContain("FirebaseApp.getApps(activity).isEmpty()");
+  expect(pluginKt).toContain("FirebaseApp.getApps(applicationContext).isNotEmpty()");
+  expect(pluginKt).toContain("if (!isFirebaseInitialized())");
   expect(pluginKt).toContain("catch (_: IllegalStateException)");
-  expect(pluginKt.indexOf("FirebaseApp.getApps(activity).isEmpty()")).toBeLessThan(
-    pluginKt.indexOf("handler.postDelayed"),
+  expect(pluginKt.indexOf("if (!isFirebaseInitialized())")).toBeLessThan(
+    pluginKt.indexOf("mainHandler.postDelayed"),
   );
 
   const tauriConf = JSON.parse(

@@ -35,6 +35,48 @@ export function createProductMobilePushPluginModule(
   adapters: ProductMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
   const pendingUnlisteners = new Set<PendingUnlistenEntry>();
+  let sessionEpoch = 0;
+  let sessionActivitySeq = 0;
+  let grantedPermissionEpoch: number | undefined;
+  const latestListenerSeq = new Map<PushEventName, number>();
+  const eventTransitionQueue = new Map<PushEventName, Promise<void>>();
+  const getSessionEpoch = () => sessionEpoch;
+  const markSessionActivity = () => {
+    sessionActivitySeq += 1;
+  };
+  const claimListenerSeq = (event: PushEventName) => {
+    sessionActivitySeq += 1;
+    const next = (latestListenerSeq.get(event) ?? 0) + 1;
+    latestListenerSeq.set(event, next);
+    return next;
+  };
+  const isLatestListenerSeq = (event: PushEventName, seq: number) =>
+    latestListenerSeq.get(event) === seq;
+  const enqueueEventTransition = <T>(
+    event: PushEventName,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    const previous = eventTransitionQueue.get(event) ?? Promise.resolve();
+    const next = previous.then(work, work);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    eventTransitionQueue.set(event, settled);
+    void settled.finally(() => {
+      if (eventTransitionQueue.get(event) === settled) {
+        eventTransitionQueue.delete(event);
+      }
+    });
+    return next;
+  };
+  const lifecycle = {
+    getSessionEpoch,
+    markSessionActivity,
+    claimListenerSeq,
+    isLatestListenerSeq,
+    enqueueEventTransition,
+  };
 
   async function runEntryUnlisten(
     entry: PendingUnlistenEntry,
@@ -111,18 +153,50 @@ export function createProductMobilePushPluginModule(
 
   return {
     async requestPermission() {
+      const startedEpoch = sessionEpoch;
+      sessionActivitySeq += 1;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}request_permission`,
       );
-      return { granted: readGranted(result) };
+      if (sessionEpoch !== startedEpoch) {
+        // Sign-out occurred while the permission prompt was pending; do not
+        // return granted so the stale caller cannot proceed to getToken().
+        return { granted: false };
+      }
+      const granted = readGranted(result);
+      if (granted) {
+        grantedPermissionEpoch = startedEpoch;
+      }
+      return { granted };
     },
     async getToken() {
+      // Bind getToken() to a permission grant from the same sessionEpoch so
+      // sign-out between requestPermission() resolving and getToken() starting
+      // can never acquire a token while signed out, without allowing a shared
+      // ticket counter to starve a replacement session's caller.
+      if (grantedPermissionEpoch !== sessionEpoch) {
+        throw new Error("Mobile push registration was cancelled by sign-out.");
+      }
+      const startedEpoch = sessionEpoch;
+      const tokenActivitySeq = ++sessionActivitySeq;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}get_token`,
       );
+      if (sessionEpoch !== startedEpoch) {
+        // Only run corrective native unregister if no newer session activity
+        // (permission, listener activation, or token request) started since.
+        if (sessionActivitySeq === tokenActivitySeq) {
+          await adapters
+            .invoke(`${COMMAND_PREFIX}unregister`)
+            .catch(() => undefined);
+        }
+        throw new Error("Mobile push registration was cancelled by sign-out.");
+      }
       return readToken(result);
     },
     async unregister() {
+      sessionEpoch += 1;
+      grantedPermissionEpoch = undefined;
       // Start native unregistration independently so a stalled JS unlisten
       // handle can never block revoking the native push registration.
       const drain = drainPendingUnlisteners();
@@ -137,6 +211,7 @@ export function createProductMobilePushPluginModule(
         drainPendingUnlisteners,
         "notification-received",
         handler,
+        lifecycle,
       );
     },
     async onNotificationTapped(handler) {
@@ -147,6 +222,7 @@ export function createProductMobilePushPluginModule(
         drainPendingUnlisteners,
         "notification-tapped",
         handler,
+        lifecycle,
       );
     },
     async onTokenRefresh(handler) {
@@ -157,6 +233,7 @@ export function createProductMobilePushPluginModule(
         drainPendingUnlisteners,
         "token-refresh",
         handler,
+        lifecycle,
       );
     },
   };
@@ -176,19 +253,68 @@ async function addActivatedListener<
   drainPendingUnlisteners: (skip?: PendingUnlistenEntry) => Promise<void>,
   event: PushEventName,
   handler: (payload: Payload) => void,
+  lifecycle: {
+    readonly getSessionEpoch: () => number;
+    readonly markSessionActivity: () => void;
+    readonly claimListenerSeq: (event: PushEventName) => number;
+    readonly isLatestListenerSeq: (event: PushEventName, seq: number) => boolean;
+    readonly enqueueEventTransition: <T>(
+      event: PushEventName,
+      work: () => Promise<T>,
+    ) => Promise<T>;
+  },
 ): Promise<{ readonly unregister: () => Promise<void> }> {
+  const startedEpoch = lifecycle.getSessionEpoch();
+  lifecycle.markSessionActivity();
   await drainPendingUnlisteners();
+  // If sign-out ran while draining prior listeners, never install a new
+  // listener or call activate_event (which would clear sign-out suppression).
+  if (lifecycle.getSessionEpoch() !== startedEpoch) {
+    return {
+      async unregister() {
+        // Already superseded by intervening sign-out.
+      },
+    };
+  }
   let active = true;
   const listener = await adapters.addPluginListener<Payload>(
     PLUGIN_NAME,
     event,
     (payload) => {
-      if (active) handler(payload);
+      if (!active || lifecycle.getSessionEpoch() !== startedEpoch) return;
+      handler(payload);
     },
   );
   const entry: PendingUnlistenEntry = { handle: listener, done: false };
+  if (lifecycle.getSessionEpoch() !== startedEpoch) {
+    active = false;
+    try {
+      await runEntryUnlisten(entry, 2);
+    } catch {
+      pendingUnlisteners.add(entry);
+    }
+    return {
+      async unregister() {
+        // Already torn down due to intervening sign-out.
+      },
+    };
+  }
+  // Claim per-event ownership only after addPluginListener succeeds so a
+  // failed registration can never suppress a concurrently unregistering
+  // listener from deactivating the native event.
+  const listenerSeq = lifecycle.claimListenerSeq(event);
+  let activatedNative = false;
   try {
-    await setEventActive(adapters, event, true);
+    activatedNative = await lifecycle.enqueueEventTransition(
+      event,
+      async () => {
+        if (lifecycle.getSessionEpoch() !== startedEpoch) {
+          return false;
+        }
+        await setEventActive(adapters, event, true);
+        return true;
+      },
+    );
   } catch (error) {
     active = false;
     try {
@@ -197,47 +323,129 @@ async function addActivatedListener<
       // Retained in pendingUnlisteners by runEntryUnlisten.
       pendingUnlisteners.add(entry);
     }
-    await deactivateEventWithRetry(adapters, event).catch(() => undefined);
+    if (lifecycle.isLatestListenerSeq(event, listenerSeq)) {
+      await deactivateEventSerialized(
+        adapters,
+        event,
+        lifecycle,
+        listenerSeq,
+      ).catch(() => undefined);
+    }
     throw error;
+  }
+  // If sign-out ran while activate_event was queued or in flight, release the
+  // listener and restore native suppression ONLY if activate_event ran and no
+  // newer session claimed this event.
+  if (lifecycle.getSessionEpoch() !== startedEpoch) {
+    active = false;
+    try {
+      await runEntryUnlisten(entry, 2);
+    } catch {
+      pendingUnlisteners.add(entry);
+    }
+    if (activatedNative && lifecycle.isLatestListenerSeq(event, listenerSeq)) {
+      await deactivateEventSerialized(
+        adapters,
+        event,
+        lifecycle,
+        listenerSeq,
+      ).catch(() => undefined);
+    }
+    return {
+      async unregister() {
+        // Already torn down due to intervening sign-out.
+      },
+    };
   }
 
   let eventDeactivated = false;
+  let inFlightUnregister: Promise<void> | undefined;
   return {
     async unregister() {
       active = false;
-      await drainPendingUnlisteners(entry);
-      let firstError: unknown;
-      if (!entry.done) {
-        try {
-          await runEntryUnlisten(entry, 2);
-        } catch (error) {
-          firstError = error;
-        }
+      if (entry.done && eventDeactivated) {
+        return;
       }
-      if (!eventDeactivated) {
-        try {
-          await deactivateEventWithRetry(adapters, event);
-          eventDeactivated = true;
-        } catch (error) {
-          firstError ??= error;
-        }
+      if (inFlightUnregister) {
+        await inFlightUnregister;
+        return;
       }
-      if (firstError !== undefined) throw firstError;
+      const attempt = (async () => {
+        await drainPendingUnlisteners(entry);
+        let firstError: unknown;
+        if (!entry.done) {
+          try {
+            await runEntryUnlisten(entry, 2);
+          } catch (error) {
+            firstError = error;
+          }
+        }
+        if (!eventDeactivated) {
+          if (!lifecycle.isLatestListenerSeq(event, listenerSeq)) {
+            eventDeactivated = true;
+          } else {
+            try {
+              await deactivateEventSerialized(
+                adapters,
+                event,
+                lifecycle,
+                listenerSeq,
+              );
+              eventDeactivated = true;
+            } catch (error) {
+              firstError ??= error;
+            }
+          }
+        }
+        if (firstError !== undefined) throw firstError;
+      })();
+      inFlightUnregister = attempt;
+      try {
+        await attempt;
+      } finally {
+        if (inFlightUnregister === attempt) inFlightUnregister = undefined;
+      }
     },
   };
+}
+
+async function deactivateEventSerialized(
+  adapters: ProductMobilePushTauriAdapters,
+  event: PushEventName,
+  lifecycle: {
+    readonly isLatestListenerSeq: (event: PushEventName, seq: number) => boolean;
+    readonly enqueueEventTransition: <T>(
+      event: PushEventName,
+      work: () => Promise<T>,
+    ) => Promise<T>;
+  },
+  listenerSeq: number,
+): Promise<void> {
+  await lifecycle.enqueueEventTransition(event, async () => {
+    await deactivateEventWithRetry(adapters, event, () =>
+      lifecycle.isLatestListenerSeq(event, listenerSeq),
+    );
+  });
 }
 
 async function deactivateEventWithRetry(
   adapters: ProductMobilePushTauriAdapters,
   event: PushEventName,
+  shouldContinue: () => boolean = () => true,
 ): Promise<void> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!shouldContinue()) {
+      return;
+    }
     try {
       await setEventActive(adapters, event, false);
       return;
     } catch (error) {
       lastError = error;
+      if (!shouldContinue()) {
+        return;
+      }
     }
   }
   throw lastError;

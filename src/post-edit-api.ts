@@ -53,7 +53,7 @@ export function changedPostEditFields(draft: MobilePostEditForm, base: MobileEdi
     return normalized;
 }
 type Request = (path: string, method?: string, body?: string) => Promise<Response>;
-async function scope<T>(session: MobileSession, signal: AbortSignal | undefined, run: (request: Request) => Promise<T>): Promise<T> {
+async function scope<T>(session: MobileSession, signal: AbortSignal | undefined, run: (request: Request, ownedSignal: AbortSignal) => Promise<T>): Promise<T> {
     const selected = snapshotFeedSession(session), owned = new AbortController();
     const cancel = () => owned.abort(signal?.reason);
     signal?.addEventListener("abort", cancel, { once: true });
@@ -68,7 +68,7 @@ async function scope<T>(session: MobileSession, signal: AbortSignal | undefined,
         });
     };
     try {
-        const result = await run(request);
+        const result = await run(request, owned.signal);
         owned.signal.throwIfAborted();
         return result;
     }
@@ -117,7 +117,7 @@ export async function loadMobileEditablePost(session: MobileSession, id: string,
     }
 }
 /** Preflight detects already-changed fields. The existing server has no atomic edit CAS. */
-export async function saveMobilePostEdit(session: MobileSession, base: MobileEditablePost, input: MobilePostEditPatch, signal?: AbortSignal): Promise<MobileEditablePost> {
+export async function saveMobilePostEdit(session: MobileSession, base: MobileEditablePost, input: MobilePostEditPatch, signal?: AbortSignal, onDispatch?: () => void): Promise<MobileEditablePost> {
     validateIdentity(base.ap_id, base.authorId);
     const selected = snapshotFeedSession(session);
     if (mobilePostLikeReadStartedAt(base, selected) === null)
@@ -127,13 +127,15 @@ export async function saveMobilePostEdit(session: MobileSession, base: MobileEdi
         throw new MobilePostEditError("変更された項目がありません。", "not_applied");
     let dispatched = false;
     try {
-        const saved = await scope(selected, signal, async (request) => {
+        const saved = await scope(selected, signal, async (request, ownedSignal) => {
             await verifyViewer(request, base.authorId);
             const fresh = await canonical(request, base.ap_id, base.authorId);
             for (const key of keys)
                 if (postEditForm(fresh)[key] !== postEditForm(base)[key])
                     throw Error("編集した項目は別の操作で変更されています。現在の保存状態を確認してください。");
+            ownedSignal.throwIfAborted();
             dispatched = true;
+            onDispatch?.();
             const response = await request("/api/posts/" + encodeURIComponent(base.ap_id), "PATCH", JSON.stringify(patch));
             if ([400, 401, 403, 404].includes(response.status)) {
                 await response.body?.cancel();

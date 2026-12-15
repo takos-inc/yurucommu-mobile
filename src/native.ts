@@ -21,8 +21,8 @@ import { load } from "@tauri-apps/plugin-store";
 import { Stronghold } from "@tauri-apps/plugin-stronghold";
 import {
   createTauriMobileDefaultProductBridge,
-  createTauriSafeFetch,
   detectTauriRuntime,
+  installTauriSafeGlobalFetch,
   type NativeBridge,
 } from "@takosjp/mobile-kit";
 import { productAdapter } from "./product.ts";
@@ -40,7 +40,7 @@ export function createProductNativeBridge(): NativeBridge {
     return createUnsupportedDesktopBridge();
   }
   if (detectTauriRuntime()) {
-    globalThis.fetch = createTauriSafeFetch(tauriFetch) as typeof fetch;
+    installTauriSafeGlobalFetch(tauriFetch);
   }
   const opener = { openUrl };
   return createTauriMobileDefaultProductBridge({

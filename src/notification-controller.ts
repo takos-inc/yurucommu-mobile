@@ -126,6 +126,7 @@ export function createNotificationController(options: {
     cursors: string[];
   }[] = [];
   let replyCursors = new Set<string>();
+  let notificationCursors = new Set<string>();
   function cancelReplies() {
     activeReplies?.abort();
     activeReplies = undefined;
@@ -189,6 +190,7 @@ export function createNotificationController(options: {
     edits.updateSession(session);
     postId = undefined;
     failedContinuation = false;
+    notificationCursors = new Set();
     state = initial();
     options.onChange?.(state);
   }
@@ -200,6 +202,7 @@ export function createNotificationController(options: {
     const read = startRead();
     postHistory = [];
     failedContinuation = false;
+    notificationCursors = new Set();
     postId = undefined;
     publish({ ...initial(), page: "notifications", loading: true });
     try {
@@ -209,6 +212,7 @@ export function createNotificationController(options: {
         read.signal,
       );
       if (!current(owner, generation)) return;
+      if (page.nextCursor) notificationCursors.add(page.nextCursor);
       publish({ ...state, ...page, loading: false, listLoaded: true });
     } catch (error) {
       if (current(owner, generation))
@@ -237,10 +241,15 @@ export function createNotificationController(options: {
     try {
       const page = await loadMobileNotifications(session, cursor, read.signal);
       if (!current(owner, generation)) return;
-      if (page.hasMore && page.nextCursor === cursor)
+      if (
+        page.hasMore &&
+        page.nextCursor &&
+        (page.nextCursor === cursor || notificationCursors.has(page.nextCursor))
+      )
         throw new Error(
           "通知の続きの位置が更新されませんでした。再読み込みしてください。",
         );
+      if (page.nextCursor) notificationCursors.add(page.nextCursor);
       publish({
         ...state,
         ...page,
@@ -454,6 +463,8 @@ export function createNotificationController(options: {
         try { discard = (await options.confirmDiscardPostEdit?.()) ?? false; } catch {}
         if (!current(beforeOwner, beforeRequest) || !discard ||
           postEditor !== editor || editor.getRevision() !== revision) return;
+        const discarded = await editor.discardDraft();
+        if (!current(beforeOwner, beforeRequest) || postEditor !== editor || !discarded) return;
       }
       releasePostEditor();
     }
@@ -876,6 +887,7 @@ export function createNotificationController(options: {
     authority++;
     request++;
     failedContinuation = false;
+    notificationCursors = new Set();
     state = initial();
   }
   return {
