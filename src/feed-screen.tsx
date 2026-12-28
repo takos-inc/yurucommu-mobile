@@ -30,6 +30,7 @@ import { createFeedTimelineController, type FeedTimelineState } from "./feed-tim
 import { PostComposer } from "./post-composer.tsx";
 import { feedSessionIdentity, snapshotFeedSession } from "./feed-session.ts";
 import { PostContent } from "./post-content.tsx";
+import { PostMedia } from "./post-media.tsx";
 import { postText } from "./post-text.ts";
 import { PostLike } from "./post-like.tsx";
 import type { PostLikeStore } from "./post-like-controller.ts";
@@ -211,7 +212,19 @@ export function Feed(props: {
                     <MobilePreviewCard class="feed-card">
                       <div class="feed-author">
                         <Show when={post.author.icon_url}>
-                          <img src={post.author.icon_url!} alt="" />
+                          {(icon) => (
+                            <PostMedia
+                              profileImage={{
+                                url: icon(),
+                                label: `${post.author.name || post.author.preferred_username || "投稿者"}のプロフィール画像`,
+                              }}
+                              session={props.session}
+                              isActive={() =>
+                                props.isActive?.() !== false &&
+                                props.likeActionsActive?.() !== false
+                              }
+                            />
+                          )}
                         </Show>
                         <div>
                           <button

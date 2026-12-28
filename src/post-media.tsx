@@ -37,7 +37,12 @@ export function PostMedia(props: {
         (!props.profileImage || props.isActive?.() !== false)
       }
     >
-      <ul class="post-media" aria-label="投稿の添付">
+      <ul
+        class="post-media"
+        aria-label={
+          props.profileImage ? props.profileImage.label : "投稿の添付"
+        }
+      >
         <For each={sources()}>
           {(source) => (
             <MediaItem
